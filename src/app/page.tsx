@@ -377,7 +377,7 @@ export default function KotoDurDashboard() {
 
   return (
     <div
-      className={`min-h-screen overflow-x-hidden transition-colors duration-200 ${
+      className={`min-h-screen overflow-x-clip transition-colors duration-200 ${
         isDark
           ? "bg-[#0F172A] text-slate-100 selection:bg-[#06B6D4]/30 selection:text-cyan-100"
           : "bg-[#F8FAFC] text-[#0F172A] selection:bg-cyan-500/20"
@@ -912,14 +912,14 @@ export default function KotoDurDashboard() {
           </div>
         </aside>
 
-        {/* CENTER SIMULATION STAGE (Mobile: 1st/Top | Tablet: Top Full-Width | Desktop: Center 6 cols) */}
-        <section className="order-1 flex flex-col gap-3 md:col-span-2 lg:order-2 lg:col-span-6">
+        {/* CENTER SIMULATION STAGE (Mobile: 1st/Top | Tablet: Top Full-Width | Desktop: Sticky Pinned Center 6 cols) */}
+        <section className="order-1 flex flex-col gap-3 md:col-span-2 lg:sticky lg:top-20 lg:order-2 lg:col-span-6 lg:self-start">
           <div
-            className={`flex flex-1 flex-col overflow-hidden rounded-2xl border shadow-sm ${cardSurface}`}
+            className={`flex flex-col overflow-hidden rounded-2xl border shadow-sm lg:h-[calc(100vh-6rem)] ${cardSurface}`}
           >
             {/* Top Canvas Telemetry Strip */}
             <div
-              className={`flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px] sm:px-4 ${
+              className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px] sm:px-4 ${
                 isDark
                   ? "border-slate-800/90 bg-[#0F172A]/80"
                   : "border-slate-200 bg-slate-50"
@@ -965,8 +965,8 @@ export default function KotoDurDashboard() {
               </div>
             </div>
 
-            {/* 60fps HTML5 Canvas (responsive height for Mobile, Tablet, and Desktop) */}
-            <div className="h-[460px] w-full flex-1 sm:h-[540px] lg:h-auto lg:min-h-[640px]">
+            {/* 60fps HTML5 Canvas (flex-1 min-h-0 ensures floating bottom-right Zoom pill is NEVER clipped) */}
+            <div className="relative h-[460px] w-full sm:h-[540px] lg:h-auto lg:min-h-0 lg:flex-1">
               <SimulationCanvas
                 engineRef={
                   engineRef as React.MutableRefObject<BusSimulationEngine>

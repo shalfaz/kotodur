@@ -1,7 +1,13 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { Maximize2, Minus, Plus } from "lucide-react";
 import type { LiveGpsUnit } from "@/app/api/telemetry/route";
+
+const DEFAULT_ZOOM = 0.86;
+const MIN_ZOOM = 0.55;
+const MAX_ZOOM = 2.0;
+const ZOOM_STEP = 0.1;
 import {
   Bus,
   BusSimulationEngine,
@@ -182,6 +188,56 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
   const replayFrameRef = useRef<ReplayFrame | null>(replayFrame);
   const onSnapshotRef = useRef(onSnapshot);
 
+  // Interactive Zoom & Pan state + refs for zero-lag 60fps Canvas reads
+  const [zoom, setZoom] = useState<number>(DEFAULT_ZOOM);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const zoomRef = useRef<number>(DEFAULT_ZOOM);
+  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const dragStateRef = useRef<{
+    active: boolean;
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  }>({
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+    moved: false,
+  });
+
+  zoomRef.current = zoom;
+  panRef.current = panOffset;
+
+  const clampZoom = (z: number) =>
+    Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(z.toFixed(2))));
+
+  const handleZoomIn = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next = clampZoom(zoomRef.current + ZOOM_STEP);
+    zoomRef.current = next;
+    setZoom(next);
+  };
+  const handleZoomOut = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next = clampZoom(zoomRef.current - ZOOM_STEP);
+    zoomRef.current = next;
+    setZoom(next);
+  };
+  const handleResetView = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    zoomRef.current = DEFAULT_ZOOM;
+    panRef.current = { x: 0, y: 0 };
+    setZoom(DEFAULT_ZOOM);
+    setPanOffset({ x: 0, y: 0 });
+  };
+
   isPausedRef.current = isPaused;
   themeRef.current = theme;
   selectedBusIdRef.current = selectedBusId;
@@ -189,6 +245,20 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
   liveGpsUnitsRef.current = liveGpsUnits;
   replayFrameRef.current = replayFrame;
   onSnapshotRef.current = onSnapshot;
+
+  // Ctrl / Alt + scroll wheel zooming without hijacking normal page scroll
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.altKey) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP;
+      setZoom((z) => clampZoom(z + delta));
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, []);
 
   // Observe container resize for crisp HiDPI canvas rendering
   useEffect(() => {
@@ -255,7 +325,9 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
             selectedBusIdRef.current,
             showHeadwayLinksRef.current,
             liveGpsUnitsRef.current,
-            replayFrameRef.current
+            replayFrameRef.current,
+            zoomRef.current,
+            panRef.current
           );
           ctx.restore();
         }
@@ -268,43 +340,177 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   }, [engineRef]);
 
-  // Allow clicking or tapping on a bus on the canvas to inspect it in the Driver HUD
-  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!onSelectBus || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
-    const { width, height } = sizeRef.current;
-    const geo = computeTrackGeometry(width, height);
-    const laneScale = width < 500 ? 6.5 : 9;
-
-    let closestId: string | null = null;
-    let minDist = width < 500 ? 36 : 32;
-    for (const bus of engineRef.current.buses) {
-      const pt = getTrackPoint(bus.position, geo);
-      const laneShift = bus.laneOffset * laneScale;
-      const bx = pt.x + pt.normalX * laneShift;
-      const by = pt.y + pt.normalY * laneShift;
-      const dist = Math.hypot(clickX - bx, clickY - by);
-      if (dist < minDist) {
-        minDist = dist;
-        closestId = bus.id;
-      }
-    }
-    onSelectBus(closestId === selectedBusIdRef.current ? null : closestId);
+  // Drag-to-pan (mouse & touch) + accurate zoom/pan-aware bus hit-detection
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragStateRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: panRef.current.x,
+      originY: panRef.current.y,
+      moved: false,
+    };
+    setIsDragging(true);
   };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag.active || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) > 4) {
+      drag.moved = true;
+    }
+    if (drag.moved) {
+      const { width, height } = sizeRef.current;
+      const limitX = width * 0.6;
+      const limitY = height * 0.6;
+      const nextX = Math.max(-limitX, Math.min(limitX, drag.originX + dx));
+      const nextY = Math.max(-limitY, Math.min(limitY, drag.originY + dy));
+      setPanOffset({ x: nextX, y: nextY });
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag.active || drag.pointerId !== e.pointerId) return;
+    const wasDrag = drag.moved;
+    drag.active = false;
+    drag.pointerId = null;
+    setIsDragging(false);
+
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+
+    // If user tapped/clicked without dragging, select bus accounting for active zoom & panOffset
+    if (!wasDrag && onSelectBus && canvasRef.current) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const screenX = e.clientX - rect.left;
+      const screenY = e.clientY - rect.top;
+      const { width, height } = sizeRef.current;
+      const cx = width / 2;
+      const cy = height / 2;
+      const z = zoomRef.current;
+      const pan = panRef.current;
+
+      // Invert canvas center-anchored zoom + pan transform
+      const worldX = (screenX - cx - pan.x) / z + cx;
+      const worldY = (screenY - cy - pan.y) / z + cy;
+
+      const geo = computeTrackGeometry(width, height);
+      const laneScale = width < 500 ? 6.5 : 9;
+      const activeBuses = replayFrameRef.current
+        ? replayFrameRef.current.buses
+        : engineRef.current.buses;
+
+      let closestId: string | null = null;
+      let minDist = (width < 500 ? 36 : 32) / Math.max(0.7, z);
+      for (const bus of activeBuses) {
+        const pt = getTrackPoint(bus.position, geo);
+        const laneShift = bus.laneOffset * laneScale;
+        const bx = pt.x + pt.normalX * laneShift;
+        const by = pt.y + pt.normalY * laneShift;
+        const dist = Math.hypot(worldX - bx, worldY - by);
+        if (dist < minDist) {
+          minDist = dist;
+          closestId = bus.id;
+        }
+      }
+      onSelectBus(closestId === selectedBusIdRef.current ? null : closestId);
+    }
+  };
+
+  const isDark = theme === "dark";
 
   return (
     <div
       ref={containerRef}
-      className="relative h-full w-full min-h-[420px] select-none overflow-hidden rounded-2xl sm:min-h-[500px]"
+      className="relative h-full w-full min-h-0 select-none overflow-hidden"
     >
       <canvas
         ref={canvasRef}
-        onClick={handleCanvasClick}
-        className="block h-full w-full cursor-pointer touch-manipulation"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        className={`block h-full w-full touch-pan-y ${
+          isDragging ? "cursor-grabbing" : "cursor-grab"
+        }`}
         aria-label="KotoDur 2D Bus Bunching and Dynamic Headway Control Simulation Canvas"
       />
+
+      {/* Visible Floating Bottom-Right Zoom & Fit Control Pill (z-20) */}
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        onPointerUp={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
+        className={`absolute bottom-3 right-3 z-20 flex items-center gap-0.5 rounded-xl border p-1 backdrop-blur-md transition ${
+          isDark
+            ? "border-slate-700 bg-[#0b1220]/95 text-slate-100 shadow-lg shadow-black/50"
+            : "border-slate-300 bg-white/95 text-slate-800 shadow-md shadow-slate-400/40"
+        }`}
+        role="group"
+        aria-label="Map zoom and pan controls"
+      >
+        <button
+          type="button"
+          onClick={handleZoomOut}
+          disabled={zoom <= MIN_ZOOM}
+          title="Zoom Out (Ctrl + Scroll)"
+          aria-label="Zoom out"
+          className={`inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg transition disabled:opacity-35 ${
+            isDark
+              ? "hover:bg-slate-800 text-slate-200"
+              : "hover:bg-slate-100 text-slate-700"
+          }`}
+        >
+          <Minus className="h-3.5 w-3.5" />
+        </button>
+
+        <span className="min-w-[44px] px-1 text-center font-mono text-[11px] font-bold tabular-nums">
+          {Math.round(zoom * 100)}%
+        </span>
+
+        <button
+          type="button"
+          onClick={handleZoomIn}
+          disabled={zoom >= MAX_ZOOM}
+          title="Zoom In (Ctrl + Scroll)"
+          aria-label="Zoom in"
+          className={`inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg transition disabled:opacity-35 ${
+            isDark
+              ? "hover:bg-slate-800 text-slate-200"
+              : "hover:bg-slate-100 text-slate-700"
+          }`}
+        >
+          <Plus className="h-3.5 w-3.5" />
+        </button>
+
+        <div
+          className={`mx-0.5 h-5 w-px ${
+            isDark ? "bg-slate-700" : "bg-slate-200"
+          }`}
+        />
+
+        <button
+          type="button"
+          onClick={handleResetView}
+          title="Reset Zoom & Center Map"
+          aria-label="Fit and reset map view"
+          className={`inline-flex min-h-[36px] items-center gap-1 rounded-lg px-2 text-[11px] font-bold transition ${
+            isDark
+              ? "text-[#06B6D4] hover:bg-slate-800"
+              : "text-cyan-700 hover:bg-slate-100"
+          }`}
+        >
+          <Maximize2 className="h-3.5 w-3.5" />
+          <span>Fit</span>
+        </button>
+      </div>
     </div>
   );
 };
@@ -320,9 +526,11 @@ function drawScene(
   selectedBusId: string | null,
   showHeadwayLinks: boolean,
   liveGpsUnits: LiveGpsUnit[],
-  replayFrame: ReplayFrame | null
+  replayFrame: ReplayFrame | null,
+  zoom: number,
+  panOffset: { x: number; y: number }
 ) {
-  // 1. Background & subtle engineering grid
+  // 1. Background & subtle engineering grid (fills full viewport seamlessly regardless of zoom/pan)
   ctx.fillStyle = palette.bg;
   ctx.fillRect(0, 0, width, height);
 
@@ -342,6 +550,14 @@ function drawScene(
 
   const geo = computeTrackGeometry(width, height);
   const isCompact = width < 500;
+
+  // Apply center-anchored Zoom & Pan transform for the world geometry
+  const cx = width / 2;
+  const cy = height / 2;
+  ctx.save();
+  ctx.translate(cx + panOffset.x, cy + panOffset.y);
+  ctx.scale(zoom, zoom);
+  ctx.translate(-cx, -cy);
 
   // 2. 2-Lane Oval Track Roadbed (Outer Stopping/Bus-Bay Lane + Inner Passing/Express Lane)
   ctx.save();
@@ -438,7 +654,10 @@ function drawScene(
     }
   }
 
-  // 10. Time-Travel Replay Watermark Banner
+  // Restore world zoom/pan transform before drawing screen-space overlays
+  ctx.restore();
+
+  // 10. Time-Travel Replay Watermark Banner (screen-space, always centered at top)
   if (replayFrame) {
     const mins = Math.floor(replayFrame.simTime / 60);
     const secs = Math.floor(replayFrame.simTime % 60);
