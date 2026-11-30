@@ -28,6 +28,7 @@ export const DriverHudWidget: React.FC<DriverHudWidgetProps> = ({
   const isJammed = bus.jamTimer > 0;
   const isHolding = !isJammed && bus.state === "HOLDING";
   const isBoarding = !isJammed && bus.state === "BOARDING";
+  const isOvertaking = !isJammed && bus.state === "MOVING" && bus.isOvertaking;
 
   let activeStopLabel = "En Route";
   if (bus.currentStopId !== null && stops[bus.currentStopId]) {
@@ -75,8 +76,8 @@ export const DriverHudWidget: React.FC<DriverHudWidgetProps> = ({
         </span>
       </div>
 
-      {/* Bus Selector Strip (01 to 06) */}
-      <div className="mb-3 grid grid-cols-6 gap-1">
+      {/* Bus Selector Strip (01 to 06) with mobile-friendly 40px touch targets */}
+      <div className="mb-3 grid grid-cols-6 gap-1.5">
         {buses.map((b) => {
           const active = b.id === bus.id;
           return (
@@ -85,7 +86,7 @@ export const DriverHudWidget: React.FC<DriverHudWidgetProps> = ({
               type="button"
               title={`${b.id} — ${b.operatorName}`}
               onClick={() => onSelectBus(b.id)}
-              className={`rounded-md py-1 font-mono text-[10px] font-bold transition ${
+              className={`min-h-[40px] rounded-lg py-1 font-mono text-xs font-bold transition sm:min-h-[32px] sm:rounded-md sm:text-[10px] ${
                 active
                   ? "bg-[#06B6D4] text-slate-950 shadow-sm shadow-cyan-500/30"
                   : isDark
@@ -136,10 +137,20 @@ export const DriverHudWidget: React.FC<DriverHudWidgetProps> = ({
           ) : isHolding ? (
             <div className="rounded-xl border border-[#F59E0B]/60 bg-[#F59E0B]/15 px-3 py-2 text-center">
               <div className="text-[10px] font-bold uppercase tracking-wider text-amber-200">
-                AI Headway Directive
+                AI Headway Directive • Outer Bay
               </div>
               <div className="mt-0.5 font-mono text-base font-extrabold tracking-tight text-[#F59E0B]">
                 HOLD AT STOP: {Math.ceil(bus.stateTimer)}s
+              </div>
+            </div>
+          ) : isOvertaking ? (
+            <div className="rounded-xl border border-[#06B6D4]/60 bg-[#06B6D4]/15 px-3 py-2 text-center">
+              <div className="flex items-center justify-center gap-1 text-[10px] font-bold uppercase tracking-wider text-cyan-200">
+                <Navigation className="h-3 w-3" />
+                Leapfrogging • Inner Express Lane
+              </div>
+              <div className="mt-0.5 font-mono text-base font-extrabold tracking-wide text-[#06B6D4]">
+                PASSING LEAD BUS
               </div>
             </div>
           ) : (
