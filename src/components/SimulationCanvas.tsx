@@ -1,10 +1,13 @@
 "use client";
 
 import React, { useEffect, useRef } from "react";
+import type { LiveGpsUnit } from "@/app/api/telemetry/route";
 import {
   Bus,
   BusSimulationEngine,
   BusStop,
+  CrossCorridorBus,
+  ReplayFrame,
   SimulationSnapshot,
   TRACK_LENGTH,
   TrackGeometry,
@@ -18,6 +21,8 @@ export interface SimulationCanvasProps {
   theme: "dark" | "light";
   selectedBusId: string | null;
   showHeadwayLinks?: boolean;
+  liveGpsUnits?: LiveGpsUnit[];
+  replayFrame?: ReplayFrame | null;
   onSelectBus?: (busId: string | null) => void;
   onSnapshot: (snapshot: SimulationSnapshot) => void;
 }
@@ -161,6 +166,8 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
   theme,
   selectedBusId,
   showHeadwayLinks = true,
+  liveGpsUnits = [],
+  replayFrame = null,
   onSelectBus,
   onSnapshot,
 }) => {
@@ -171,12 +178,16 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
   const themeRef = useRef(theme);
   const selectedBusIdRef = useRef(selectedBusId);
   const showHeadwayLinksRef = useRef(showHeadwayLinks);
+  const liveGpsUnitsRef = useRef<LiveGpsUnit[]>(liveGpsUnits);
+  const replayFrameRef = useRef<ReplayFrame | null>(replayFrame);
   const onSnapshotRef = useRef(onSnapshot);
 
   isPausedRef.current = isPaused;
   themeRef.current = theme;
   selectedBusIdRef.current = selectedBusId;
   showHeadwayLinksRef.current = showHeadwayLinks;
+  liveGpsUnitsRef.current = liveGpsUnits;
+  replayFrameRef.current = replayFrame;
   onSnapshotRef.current = onSnapshot;
 
   // Observe container resize for crisp HiDPI canvas rendering
@@ -215,12 +226,12 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
       lastTimestamp = now;
 
       const engine = engineRef.current;
-      if (!isPausedRef.current) {
+      if (!isPausedRef.current && !replayFrameRef.current) {
         engine.step(dt);
       }
 
       // Emit React UI snapshot at ~7 Hz so dashboard stays fluid without 60fps re-renders
-      if (now - lastSnapshotEmit >= 140) {
+      if (!replayFrameRef.current && now - lastSnapshotEmit >= 140) {
         lastSnapshotEmit = now;
         onSnapshotRef.current(engine.getSnapshot());
       }
@@ -242,7 +253,9 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
             themeRef.current === "dark" ? DARK_PALETTE : LIGHT_PALETTE,
             themeRef.current,
             selectedBusIdRef.current,
-            showHeadwayLinksRef.current
+            showHeadwayLinksRef.current,
+            liveGpsUnitsRef.current,
+            replayFrameRef.current
           );
           ctx.restore();
         }
@@ -255,7 +268,7 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   }, [engineRef]);
 
-  // Allow clicking on a bus on the canvas to inspect it
+  // Allow clicking or tapping on a bus on the canvas to inspect it in the Driver HUD
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!onSelectBus || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
@@ -263,12 +276,16 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
     const clickY = e.clientY - rect.top;
     const { width, height } = sizeRef.current;
     const geo = computeTrackGeometry(width, height);
+    const laneScale = width < 500 ? 6.5 : 9;
 
     let closestId: string | null = null;
-    let minDist = 28;
+    let minDist = width < 500 ? 36 : 32;
     for (const bus of engineRef.current.buses) {
       const pt = getTrackPoint(bus.position, geo);
-      const dist = Math.hypot(clickX - pt.x, clickY - pt.y);
+      const laneShift = bus.laneOffset * laneScale;
+      const bx = pt.x + pt.normalX * laneShift;
+      const by = pt.y + pt.normalY * laneShift;
+      const dist = Math.hypot(clickX - bx, clickY - by);
       if (dist < minDist) {
         minDist = dist;
         closestId = bus.id;
@@ -280,12 +297,12 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
   return (
     <div
       ref={containerRef}
-      className="relative h-full w-full min-h-[460px] select-none overflow-hidden rounded-2xl"
+      className="relative h-full w-full min-h-[420px] select-none overflow-hidden rounded-2xl sm:min-h-[500px]"
     >
       <canvas
         ref={canvasRef}
         onClick={handleCanvasClick}
-        className="block h-full w-full cursor-pointer"
+        className="block h-full w-full cursor-pointer touch-manipulation"
         aria-label="KotoDur 2D Bus Bunching and Dynamic Headway Control Simulation Canvas"
       />
     </div>
@@ -301,7 +318,9 @@ function drawScene(
   palette: Palette,
   theme: "dark" | "light",
   selectedBusId: string | null,
-  showHeadwayLinks: boolean
+  showHeadwayLinks: boolean,
+  liveGpsUnits: LiveGpsUnit[],
+  replayFrame: ReplayFrame | null
 ) {
   // 1. Background & subtle engineering grid
   ctx.fillStyle = palette.bg;
@@ -322,71 +341,122 @@ function drawScene(
   ctx.stroke();
 
   const geo = computeTrackGeometry(width, height);
+  const isCompact = width < 500;
 
-  // 2. Oval Track Roadbed
+  // 2. 2-Lane Oval Track Roadbed (Outer Stopping/Bus-Bay Lane + Inner Passing/Express Lane)
   ctx.save();
   traceTrackPath(ctx, geo);
   ctx.strokeStyle = palette.trackOuter;
-  ctx.lineWidth = 34;
+  ctx.lineWidth = isCompact ? 34 : 46;
   ctx.stroke();
 
-  traceTrackPath(ctx, geo);
-  ctx.strokeStyle = palette.trackRoad;
-  ctx.lineWidth = 26;
-  ctx.stroke();
-
-  // Inner & outer road shoulder borders
+  // Outer & inner road curb borders
   traceTrackPath(ctx, geo);
   ctx.strokeStyle = palette.trackEdge;
-  ctx.lineWidth = 28;
-  ctx.globalCompositeOperation = "source-over";
-  // Redraw roadbed inside border for crisp double-edge look
+  ctx.lineWidth = isCompact ? 30 : 40;
   ctx.stroke();
 
+  // Main 2-lane asphalt roadbed
   traceTrackPath(ctx, geo);
   ctx.strokeStyle = palette.trackRoad;
-  ctx.lineWidth = 25;
+  ctx.lineWidth = isCompact ? 27 : 37;
   ctx.stroke();
 
-  // Center dashed transit lane line
+  // Crisp dashed center lane divider separating Outer Stopping Lane and Inner Passing Lane
   traceTrackPath(ctx, geo);
   ctx.strokeStyle = palette.trackCenterDash;
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([8, 10]);
+  ctx.lineWidth = isCompact ? 1.4 : 1.75;
+  ctx.setLineDash(isCompact ? [6, 6] : [8, 8]);
   ctx.lineDashOffset = -animTime * 18;
   ctx.stroke();
   ctx.setLineDash([]);
   ctx.restore();
 
-  // 3. Red Traffic Bottleneck Zone (Farmgate -> Shahbag)
+  // 3. Red Traffic Bottleneck Zone (Farmgate lower-right section)
   if (engine.bottleneck.enabled) {
-    drawBottleneckZone(ctx, geo, engine, animTime, palette);
+    drawBottleneckZone(ctx, geo, engine, animTime, palette, isCompact);
+  }
+
+  const activeStops = replayFrame ? replayFrame.stops : engine.stops;
+  const activeBuses = replayFrame ? replayFrame.buses : engine.buses;
+  const activeCrossBuses: CrossCorridorBus[] = replayFrame
+    ? replayFrame.crossBuses
+    : engine.crossBuses;
+
+  // 3b. Multi-Corridor Intersecting Route (Uttara <-> Sadarghat via Farmgate Transfer Hub)
+  if (engine.config.multiCorridorEnabled) {
+    drawCrossCorridorAndHub(
+      ctx,
+      geo,
+      width,
+      engine,
+      activeCrossBuses,
+      animTime,
+      theme,
+      isCompact
+    );
   }
 
   // 4. Directional flow chevrons on the track
   drawTrackDirectionChevrons(ctx, geo, palette);
 
   // 5. Center HUD Emblem inside the oval
-  drawCenterStatus(ctx, geo, engine, palette);
+  drawCenterStatus(ctx, geo, engine, palette, isCompact);
 
   // 6. Stops & Waiting Passenger Dots
-  for (const stop of engine.stops) {
-    drawStopAndPassengers(ctx, geo, stop, palette, width, height);
+  for (const stop of activeStops) {
+    drawStopAndPassengers(ctx, geo, stop, palette, width, height, isCompact);
   }
 
   // 7. Visual Headway Link Lines connecting each bus to the bus ahead
   if (showHeadwayLinks) {
-    drawAllHeadwayLinks(ctx, geo, engine, theme, selectedBusId);
+    drawAllHeadwayLinks(
+      ctx,
+      geo,
+      engine,
+      activeBuses,
+      theme,
+      selectedBusId,
+      isCompact
+    );
   } else if (selectedBusId) {
-    const selected = engine.buses.find((b) => b.id === selectedBusId);
+    const selected = activeBuses.find((b) => b.id === selectedBusId);
     if (selected) {
       drawSelectedBusHeadwayIndicator(ctx, geo, selected, engine);
     }
   }
 
   // 8. Buses with status rings & hold countdown badges
-  for (const bus of engine.buses) {
-    drawBus(ctx, geo, bus, animTime, palette, bus.id === selectedBusId);
+  for (const bus of activeBuses) {
+    drawBus(ctx, geo, bus, animTime, palette, bus.id === selectedBusId, isCompact);
+  }
+
+  // 9. Distributed Live Mobile GPS Units (pulsing purple LIVE GPS badge)
+  if (!replayFrame && liveGpsUnits.length > 0) {
+    for (const unit of liveGpsUnits) {
+      drawLiveGpsUnit(ctx, geo, unit, animTime, isCompact);
+    }
+  }
+
+  // 10. Time-Travel Replay Watermark Banner
+  if (replayFrame) {
+    const mins = Math.floor(replayFrame.simTime / 60);
+    const secs = Math.floor(replayFrame.simTime % 60);
+    const label = `TIME-TRAVEL REPLAY • T=${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    ctx.save();
+    ctx.font = "800 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const rw = ctx.measureText(label).width + 20;
+    drawRoundedRect(ctx, width / 2 - rw / 2, 10, rw, 22, 11);
+    ctx.fillStyle = "rgba(180, 83, 9, 0.94)";
+    ctx.fill();
+    ctx.strokeStyle = "#F59E0B";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.fillStyle = "#FEF3C7";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, width / 2, 21.5);
+    ctx.restore();
   }
 }
 
@@ -395,7 +465,8 @@ function drawBottleneckZone(
   geo: TrackGeometry,
   engine: BusSimulationEngine,
   animTime: number,
-  palette: Palette
+  palette: Palette,
+  isCompact: boolean
 ) {
   const { startPosition, endPosition } = engine.bottleneck;
   const pulse = 0.5 + 0.5 * Math.sin(animTime * 3.2);
@@ -404,21 +475,21 @@ function drawBottleneckZone(
   // Outer red congestion glow
   traceTrackSegment(ctx, geo, startPosition, endPosition, 56);
   ctx.strokeStyle = palette.bottleneckGlow;
-  ctx.lineWidth = 38 + pulse * 6;
+  ctx.lineWidth = (isCompact ? 36 : 48) + pulse * 5;
   ctx.lineCap = "round";
   ctx.stroke();
 
-  // Red tinted asphalt overlay
+  // Red tinted asphalt overlay across both lanes
   traceTrackSegment(ctx, geo, startPosition, endPosition, 56);
-  ctx.strokeStyle = "rgba(220, 38, 38, 0.34)";
-  ctx.lineWidth = 25;
+  ctx.strokeStyle = "rgba(220, 38, 38, 0.30)";
+  ctx.lineWidth = isCompact ? 27 : 37;
   ctx.lineCap = "butt";
   ctx.stroke();
 
   // Animated hazard dashed stripes
   traceTrackSegment(ctx, geo, startPosition, endPosition, 56);
   ctx.strokeStyle = palette.bottleneckStroke;
-  ctx.lineWidth = 3;
+  ctx.lineWidth = isCompact ? 2.4 : 3;
   ctx.setLineDash([10, 8]);
   ctx.lineDashOffset = -animTime * 12;
   ctx.stroke();
@@ -426,16 +497,20 @@ function drawBottleneckZone(
 
   // Bottleneck callout badge centered cleanly inside the lower inner loop (never touching track lines or center HUD)
   const badgeX = geo.centerX;
-  const badgeY = geo.centerY + Math.min(geo.straightLength / 2 + 12, 76);
+  const badgeY = geo.centerY + Math.min(geo.straightLength / 2 + 12, isCompact ? 58 : 76);
 
   const dropPct = Math.round((1 - engine.bottleneck.speedFactor) * 100);
-  const label = `BOTTLENECK (-${dropPct}% SPEED)`;
-  ctx.font = "700 9.5px ui-sans-serif, system-ui, -apple-system, sans-serif";
+  const label = isCompact
+    ? `BOTTLENECK -${dropPct}%`
+    : `BOTTLENECK (-${dropPct}% SPEED)`;
+  ctx.font = isCompact
+    ? "700 8px ui-sans-serif, system-ui, -apple-system, sans-serif"
+    : "700 9.5px ui-sans-serif, system-ui, -apple-system, sans-serif";
   const textW = ctx.measureText(label).width;
-  const bw = textW + 16;
-  const bh = 19;
+  const bw = textW + (isCompact ? 10 : 16);
+  const bh = isCompact ? 16 : 19;
 
-  drawRoundedRect(ctx, badgeX - bw / 2, badgeY - bh / 2, bw, bh, 9.5);
+  drawRoundedRect(ctx, badgeX - bw / 2, badgeY - bh / 2, bw, bh, bh / 2);
   ctx.fillStyle = palette.bottleneckBadgeBg;
   ctx.fill();
   ctx.strokeStyle = "rgba(248, 113, 113, 0.7)";
@@ -446,6 +521,155 @@ function drawBottleneckZone(
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(label, badgeX, badgeY + 0.5);
+  ctx.restore();
+}
+
+function drawCrossCorridorAndHub(
+  ctx: CanvasRenderingContext2D,
+  geo: TrackGeometry,
+  width: number,
+  engine: BusSimulationEngine,
+  crossBuses: CrossCorridorBus[],
+  animTime: number,
+  theme: "dark" | "light",
+  isCompact: boolean
+) {
+  const farmgatePt = getTrackPoint(415, geo);
+  const hubX = farmgatePt.x;
+  const hubY = farmgatePt.y;
+  const xStart = isCompact ? 12 : 20; // Sadarghat terminal (left)
+  const xEnd = width - (isCompact ? 12 : 20); // Uttara terminal (right)
+  const isDark = theme === "dark";
+  const hub = engine.getHubTelemetry();
+
+  ctx.save();
+  // Crossing roadbed (Uttara <-> Sadarghat perpendicular corridor)
+  ctx.beginPath();
+  ctx.moveTo(xStart, hubY);
+  ctx.lineTo(xEnd, hubY);
+  ctx.strokeStyle = isDark
+    ? "rgba(139, 92, 246, 0.18)"
+    : "rgba(124, 58, 237, 0.14)";
+  ctx.lineWidth = isCompact ? 14 : 18;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(xStart, hubY);
+  ctx.lineTo(xEnd, hubY);
+  ctx.strokeStyle = isDark
+    ? "rgba(167, 139, 250, 0.45)"
+    : "rgba(124, 58, 237, 0.45)";
+  ctx.lineWidth = 1.4;
+  ctx.setLineDash([6, 6]);
+  ctx.lineDashOffset = animTime * 14;
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Terminal labels: Sadarghat (left) & Uttara (right)
+  ctx.font = isCompact
+    ? "700 8px ui-sans-serif, system-ui, -apple-system, sans-serif"
+    : "700 9px ui-sans-serif, system-ui, -apple-system, sans-serif";
+  const drawTermTag = (label: string, x: number, alignLeft: boolean) => {
+    const tw = ctx.measureText(label).width + 10;
+    const tx = alignLeft ? x : x - tw;
+    const ty = hubY - (isCompact ? 20 : 23);
+    drawRoundedRect(ctx, tx, ty, tw, 15, 5);
+    ctx.fillStyle = isDark
+      ? "rgba(76, 29, 149, 0.88)"
+      : "rgba(124, 58, 237, 0.92)";
+    ctx.fill();
+    ctx.fillStyle = "#f5f3ff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, tx + tw / 2, ty + 7.8);
+  };
+  drawTermTag("Sadarghat", xStart, true);
+  drawTermTag("Uttara", xEnd, false);
+
+  // Farmgate Transfer Hub glowing ring
+  const pulse = 0.5 + 0.5 * Math.sin(animTime * 4.2);
+  ctx.beginPath();
+  ctx.arc(hubX, hubY, (isCompact ? 15 : 21) + pulse * 4, 0, Math.PI * 2);
+  ctx.strokeStyle = hub.cascadingJamActive
+    ? "rgba(239, 68, 68, 0.75)"
+    : hub.activeSyncHold
+      ? "rgba(16, 185, 129, 0.85)"
+      : "rgba(139, 92, 246, 0.6)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  if (hub.activeSyncHold || hub.cascadingJamActive) {
+    const badge = hub.cascadingJamActive ? "HUB CASCADE JAM" : "TRANSFER SYNC";
+    ctx.font = "800 8px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const bw = ctx.measureText(badge).width + 10;
+    const by = hubY + (isCompact ? 16 : 20);
+    drawRoundedRect(ctx, hubX - bw / 2, by, bw, 14, 7);
+    ctx.fillStyle = hub.cascadingJamActive ? "#b91c1c" : "#047857";
+    ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(badge, hubX, by + 7.5);
+  }
+
+  // Render the 4 Uttara-01..Uttara-04 intersecting buses
+  for (const cb of crossBuses) {
+    // Map crossPos [0..500] = Uttara (xEnd) -> Farmgate Hub (hubX), [500..1000] = Hub -> Sadarghat (xStart)
+    const x =
+      cb.position <= 500
+        ? xEnd - (cb.position / 500) * (xEnd - hubX)
+        : hubX - ((cb.position - 500) / 500) * (hubX - xStart);
+    const laneY = hubY + (cb.direction === 1 ? -4.5 : 4.5);
+
+    ctx.save();
+    ctx.translate(x, laneY);
+
+    // Status ring for transfer hold or cascading jam
+    if (cb.state === "TRANSFER_HOLD") {
+      ctx.beginPath();
+      ctx.arc(0, 0, isCompact ? 10 : 12, 0, Math.PI * 2);
+      ctx.strokeStyle = "#F59E0B";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    } else if (cb.state === "JAMMED") {
+      ctx.beginPath();
+      ctx.arc(0, 0, isCompact ? 10 : 12, 0, Math.PI * 2);
+      ctx.strokeStyle = "#EF4444";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    // Violet vector shuttle bus
+    const bl = isCompact ? 14 : 17;
+    const bw = isCompact ? 7 : 8.5;
+    drawRoundedRect(ctx, -bl / 2, -bw / 2, bl, bw, 2.5);
+    ctx.fillStyle = "#8B5CF6";
+    ctx.fill();
+    ctx.strokeStyle = isDark ? "#0f172a" : "#ffffff";
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // Windshield facing travel direction
+    const wx = cb.direction === 1 ? -bl / 2 + 1.5 : bl / 2 - 4;
+    ctx.fillStyle = "#e0f2fe";
+    ctx.fillRect(wx, -bw / 2 + 1.5, 2.5, bw - 3);
+
+    // Compact bus label
+    const lbl = isCompact ? cb.id.replace("Uttara-", "U") : cb.id;
+    ctx.font = "700 7.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const lw = ctx.measureText(lbl).width + 6;
+    const ly = cb.direction === 1 ? -13 : 13;
+    drawRoundedRect(ctx, -lw / 2, ly - 5.5, lw, 11, 3);
+    ctx.fillStyle = isDark ? "rgba(15, 23, 42, 0.9)" : "rgba(76, 29, 149, 0.9)";
+    ctx.fill();
+    ctx.fillStyle = "#f5f3ff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(lbl, 0, ly + 0.3);
+
+    ctx.restore();
+  }
+
   ctx.restore();
 }
 
@@ -477,11 +701,11 @@ function drawCenterStatus(
   ctx: CanvasRenderingContext2D,
   geo: TrackGeometry,
   engine: BusSimulationEngine,
-  palette: Palette
+  palette: Palette,
+  isCompact: boolean
 ) {
   const { centerX: cx } = geo;
-  // Slightly above geometric center so it stays well clear of the lower bottleneck badge
-  const cy = geo.centerY - 14;
+  const cy = geo.centerY - (isCompact ? 10 : 14);
   const metrics = engine.getMetrics();
   const isAi = engine.config.isAiControlEnabled;
 
@@ -491,32 +715,66 @@ function drawCenterStatus(
 
   // Brand Title
   ctx.fillStyle = palette.centerTitle;
-  ctx.font = "800 17px ui-sans-serif, system-ui, -apple-system, sans-serif";
-  ctx.fillText("KotoDur  কতদূর", cx, cy - 26);
+  ctx.font = isCompact
+    ? "800 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif"
+    : "800 17px ui-sans-serif, system-ui, -apple-system, sans-serif";
+  ctx.fillText("KotoDur কতদূর", cx, cy - (isCompact ? 20 : 26));
 
-  // Mode Pill (compact for vertical stadium interior)
-  const modeText = isAi ? "AI HEADWAY CONTROL" : "UNCONTROLLED MODE";
-  ctx.font = "700 9.5px ui-sans-serif, system-ui, -apple-system, sans-serif";
-  const mw = ctx.measureText(modeText).width + 18;
-  drawRoundedRect(ctx, cx - mw / 2, cy - 9, mw, 20, 10);
-  ctx.fillStyle = isAi ? "rgba(6, 182, 212, 0.16)" : "rgba(245, 158, 11, 0.16)";
+  // Mode Pill (3-way: Uncontrolled / Heuristic / Q-Learning RL)
+  const mode = engine.config.controlMode;
+  const modeText =
+    mode === "rl"
+      ? isCompact
+        ? "Q-LEARNING RL"
+        : "Q-LEARNING RL AGENT"
+      : mode === "heuristic"
+        ? isCompact
+          ? "HEURISTIC AI"
+          : "HEURISTIC CONTROL"
+        : isCompact
+          ? "UNCONTROLLED"
+          : "UNCONTROLLED MODE";
+  ctx.font = isCompact
+    ? "700 8px ui-sans-serif, system-ui, -apple-system, sans-serif"
+    : "700 9.5px ui-sans-serif, system-ui, -apple-system, sans-serif";
+  const mw = ctx.measureText(modeText).width + (isCompact ? 12 : 18);
+  const mh = isCompact ? 16 : 20;
+  drawRoundedRect(ctx, cx - mw / 2, cy - mh / 2, mw, mh, mh / 2);
+  ctx.fillStyle =
+    mode === "rl"
+      ? "rgba(139, 92, 246, 0.16)"
+      : mode === "heuristic"
+        ? "rgba(6, 182, 212, 0.16)"
+        : "rgba(245, 158, 11, 0.16)";
   ctx.fill();
-  ctx.strokeStyle = isAi ? "rgba(6, 182, 212, 0.6)" : "rgba(245, 158, 11, 0.6)";
+  ctx.strokeStyle =
+    mode === "rl"
+      ? "rgba(139, 92, 246, 0.65)"
+      : mode === "heuristic"
+        ? "rgba(6, 182, 212, 0.6)"
+        : "rgba(245, 158, 11, 0.6)";
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  ctx.fillStyle = isAi ? "#0891b2" : "#d97706";
-  ctx.fillText(modeText, cx, cy + 1.5);
+  ctx.fillStyle =
+    mode === "rl" ? "#7c3aed" : mode === "heuristic" ? "#0891b2" : "#d97706";
+  ctx.fillText(modeText, cx, cy + 0.5);
 
-  // Compact two-line live summary so it never touches left/right headway links
+  // Compact two-line live summary
   ctx.fillStyle = palette.centerSub;
-  ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = isCompact
+    ? "600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace"
+    : "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.fillText(
-    `H*: ${metrics.idealHeadway.toFixed(1)}s  •  CV: ${metrics.headwayCv.toFixed(0)}%`,
+    `H*:${metrics.idealHeadway.toFixed(1)}s • CV:${metrics.headwayCv.toFixed(0)}%`,
     cx,
-    cy + 25
+    cy + (isCompact ? 18 : 25)
   );
-  ctx.fillText(`Waiting: ${metrics.totalWaiting} pax`, cx, cy + 41);
+  ctx.fillText(
+    `Waiting: ${metrics.totalWaiting} pax`,
+    cx,
+    cy + (isCompact ? 30 : 41)
+  );
 
   ctx.restore();
 }
@@ -527,14 +785,15 @@ function drawStopAndPassengers(
   stop: BusStop,
   palette: Palette,
   canvasWidth: number,
-  canvasHeight: number
+  canvasHeight: number,
+  isCompact: boolean
 ) {
   const pt = getTrackPoint(stop.position, geo);
   const tangentX = Math.cos(pt.angle);
   const tangentY = Math.sin(pt.angle);
   const waitCount = stop.waitingPassengers.length;
 
-  // 1. Waiting passenger dots clustered beside the stop (outer side of vertical oval)
+  // 1. Waiting passenger dots clustered beside the outer bus-bay stop
   const dotColor =
     waitCount >= 18
       ? palette.passengerCrowded
@@ -542,24 +801,35 @@ function drawStopAndPassengers(
         ? palette.passengerBusy
         : palette.passengerNormal;
 
+  const stopBayOffset = isCompact ? 13.5 : 18;
+  const dotScale = isCompact ? 0.68 : 1;
+  const dotRadius = isCompact ? 1.8 : 2.4;
   ctx.save();
   ctx.fillStyle = dotColor;
   for (const p of stop.waitingPassengers) {
-    const px = pt.x + tangentX * p.tangentOffset + pt.normalX * p.normalOffset;
-    const py = pt.y + tangentY * p.tangentOffset + pt.normalY * p.normalOffset;
+    const px =
+      pt.x +
+      tangentX * (p.tangentOffset * dotScale) +
+      pt.normalX * (p.normalOffset * dotScale + (isCompact ? 6 : 9));
+    const py =
+      pt.y +
+      tangentY * (p.tangentOffset * dotScale) +
+      pt.normalY * (p.normalOffset * dotScale + (isCompact ? 6 : 9));
     ctx.beginPath();
-    ctx.arc(px, py, 2.5, 0, Math.PI * 2);
+    ctx.arc(px, py, dotRadius, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
 
-  // 2. Stop marker node on the track
+  // 2. Stop marker node anchored on the Outer Bus-Bay curb
+  const sx = pt.x + pt.normalX * stopBayOffset;
+  const sy = pt.y + pt.normalY * stopBayOffset;
   ctx.save();
   ctx.beginPath();
-  ctx.arc(pt.x, pt.y, 6.5, 0, Math.PI * 2);
+  ctx.arc(sx, sy, isCompact ? 4.5 : 5.8, 0, Math.PI * 2);
   ctx.fillStyle = palette.stopFill;
   ctx.fill();
-  ctx.lineWidth = 2.5;
+  ctx.lineWidth = isCompact ? 2 : 2.4;
   ctx.strokeStyle =
     waitCount >= 18
       ? palette.passengerCrowded
@@ -569,35 +839,32 @@ function drawStopAndPassengers(
   ctx.stroke();
 
   ctx.beginPath();
-  ctx.arc(pt.x, pt.y, 2, 0, Math.PI * 2);
+  ctx.arc(sx, sy, isCompact ? 1.4 : 1.8, 0, Math.PI * 2);
   ctx.fillStyle = palette.stopStroke;
   ctx.fill();
 
-  // 3. Stop name label aligned cleanly outside the vertical stadium
-  const compact = canvasWidth < 560;
-  ctx.font = compact
-    ? "600 9.5px ui-sans-serif, system-ui, -apple-system, sans-serif"
+  // 3. Stop name label aligned cleanly outside the 2-lane vertical stadium
+  ctx.font = isCompact
+    ? "600 8.5px ui-sans-serif, system-ui, -apple-system, sans-serif"
     : "600 10.5px ui-sans-serif, system-ui, -apple-system, sans-serif";
   const countSuffix = waitCount > 0 ? ` (${waitCount})` : "";
   const text = `${stop.name}${countSuffix}`;
   const tw = ctx.measureText(text).width;
-  const padX = 7;
+  const padX = isCompact ? 4.5 : 7;
   const boxW = tw + padX * 2;
-  const boxH = 20;
+  const boxH = isCompact ? 16 : 20;
 
   let lx: number;
   let ly: number;
 
   if (Math.abs(pt.normalX) > 0.35) {
-    // Left or Right side of vertical loop: place label cleanly outward horizontally
     const sideDir = pt.normalX > 0 ? 1 : -1;
-    const edgeGap = 38;
+    const edgeGap = isCompact ? 24 : 46;
     lx = pt.x + sideDir * (edgeGap + boxW / 2);
-    ly = pt.y + pt.normalY * 14;
+    ly = pt.y + pt.normalY * (isCompact ? 10 : 14);
   } else {
-    // North (top) or South (bottom) apex: center label neatly above or below
     lx = pt.x;
-    ly = pt.y + pt.normalY * 42;
+    ly = pt.y + pt.normalY * (isCompact ? 34 : 49);
   }
 
   // Clamp neatly inside canvas bounds
@@ -623,13 +890,15 @@ function drawAllHeadwayLinks(
   ctx: CanvasRenderingContext2D,
   geo: TrackGeometry,
   engine: BusSimulationEngine,
+  buses: Bus[],
   theme: "dark" | "light",
-  selectedBusId: string | null
+  selectedBusId: string | null,
+  isCompact: boolean
 ) {
-  if (engine.buses.length < 2) return;
-  const ordered = [...engine.buses].sort((a, b) => a.position - b.position);
+  if (buses.length < 2) return;
+  const ordered = [...buses].sort((a, b) => a.position - b.position);
   const ideal = engine.getIdealHeadwaySeconds();
-  const innerOffset = 20; // offset slightly inside the oval so lines never clutter stop nodes
+  const innerOffset = isCompact ? 20 : 28; // cleanly inside the widened 2-lane inner curb
 
   for (let i = 0; i < ordered.length; i++) {
     const bus = ordered[i];
@@ -743,17 +1012,22 @@ function drawBus(
   bus: Bus,
   animTime: number,
   palette: Palette,
-  isSelected: boolean
+  isSelected: boolean,
+  isCompact: boolean
 ) {
   const pt = getTrackPoint(bus.position, geo);
+  // Lateral shift across the 2-lane corridor (+9px = Outer Bus-Bay Lane, -9px = Inner Passing Lane)
+  const laneShift = bus.laneOffset * (isCompact ? 6.5 : 9);
+  const bx = pt.x + pt.normalX * laneShift;
+  const by = pt.y + pt.normalY * laneShift;
 
   ctx.save();
-  ctx.translate(pt.x, pt.y);
+  ctx.translate(bx, by);
 
-  // 1. Status Ring (Jam Override = Red Hazard, Emerald = Moving, Sky Blue = Boarding, Amber/Red pulsing = Holding)
+  // 1. Status Ring (Jam = Red Hazard, Overtaking = Cyan Express, Moving = Emerald, Boarding = Sky Blue, Holding = Amber/Red pulse)
   if (bus.jamTimer > 0) {
     const pulsePhase = (animTime * 3.0) % 1;
-    const pulseRadius = 16 + pulsePhase * 16;
+    const pulseRadius = 15 + pulsePhase * 15;
     const pulseAlpha = (1 - pulsePhase) * 0.85;
 
     ctx.beginPath();
@@ -763,21 +1037,32 @@ function drawBus(
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.arc(0, 0, 17.5, 0, Math.PI * 2);
+    ctx.arc(0, 0, 16, 0, Math.PI * 2);
     ctx.fillStyle = "rgba(239, 68, 68, 0.28)";
     ctx.fill();
     ctx.strokeStyle = "#ef4444";
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 2.8;
     ctx.stroke();
+  } else if (bus.isOvertaking && bus.state === "MOVING") {
+    ctx.beginPath();
+    ctx.arc(0, 0, isSelected ? 18 : 15.5, 0, Math.PI * 2);
+    ctx.strokeStyle = "#06B6D4";
+    ctx.lineWidth = isSelected ? 3 : 2.5;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(0, 0, 15.5, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(6, 182, 212, 0.20)";
+    ctx.fill();
   } else if (bus.state === "MOVING") {
     ctx.beginPath();
-    ctx.arc(0, 0, isSelected ? 19 : 16, 0, Math.PI * 2);
+    ctx.arc(0, 0, isSelected ? 18 : 15, 0, Math.PI * 2);
     ctx.strokeStyle = "#10b981";
     ctx.lineWidth = isSelected ? 3 : 2.25;
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.arc(0, 0, 16, 0, Math.PI * 2);
+    ctx.arc(0, 0, 15, 0, Math.PI * 2);
     ctx.fillStyle = "rgba(16, 185, 129, 0.14)";
     ctx.fill();
   } else if (bus.state === "BOARDING") {
@@ -837,11 +1122,11 @@ function drawBus(
   ctx.save();
   ctx.rotate(pt.angle);
 
-  const busLen = 22;
-  const busWid = 11.5;
+  const busLen = isCompact ? 17 : 20.5;
+  const busWid = isCompact ? 8.8 : 10.5;
 
   // Chassis
-  drawRoundedRect(ctx, -busLen / 2, -busWid / 2, busLen, busWid, 3.5);
+  drawRoundedRect(ctx, -busLen / 2, -busWid / 2, busLen, busWid, 3.2);
   ctx.fillStyle = palette.busBody;
   ctx.fill();
   ctx.strokeStyle = palette.busStroke;
@@ -850,11 +1135,13 @@ function drawBus(
 
   // Status-tinted roof stripe
   const stripeColor =
-    bus.state === "MOVING"
-      ? "#10b981"
-      : bus.state === "BOARDING"
-        ? "#0ea5e9"
-        : "#f59e0b";
+    bus.isOvertaking && bus.state === "MOVING"
+      ? "#06B6D4"
+      : bus.state === "MOVING"
+        ? "#10b981"
+        : bus.state === "BOARDING"
+          ? "#0ea5e9"
+          : "#f59e0b";
   drawRoundedRect(ctx, -busLen / 2 + 3, -busWid / 2 + 2.5, 10, busWid - 5, 1.5);
   ctx.fillStyle = stripeColor;
   ctx.fill();
@@ -873,19 +1160,22 @@ function drawBus(
   ctx.restore();
 
   // 3. Bus Short Label Tag on the INNER side of the track loop (facing inward, zero overlap with outer stop labels)
-  ctx.font = "700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-  const idW = ctx.measureText(bus.id).width + 9;
-  const idH = 14.5;
+  ctx.font = isCompact
+    ? "700 7.5px ui-monospace, SFMono-Regular, Menlo, monospace"
+    : "700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  const badgeText = isCompact ? bus.fleetNumber : bus.id;
+  const idW = ctx.measureText(badgeText).width + (isCompact ? 7 : 9);
+  const idH = isCompact ? 12.5 : 14.5;
 
   let tagOffsetX: number;
   let tagOffsetY: number;
   if (Math.abs(pt.normalX) > 0.35) {
     const inwardDir = pt.normalX > 0 ? -1 : 1;
-    tagOffsetX = inwardDir * (21 + idW / 2);
+    tagOffsetX = inwardDir * ((isCompact ? 16 : 21) + idW / 2);
     tagOffsetY = -pt.normalY * 10;
   } else {
     tagOffsetX = 0;
-    tagOffsetY = -pt.normalY * 26;
+    tagOffsetY = -pt.normalY * (isCompact ? 20 : 26);
   }
 
   drawRoundedRect(
@@ -901,7 +1191,7 @@ function drawBus(
   ctx.fillStyle = isSelected ? "#0f172a" : palette.busIdText;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(bus.id, tagOffsetX, tagOffsetY + 0.5);
+  ctx.fillText(badgeText, tagOffsetX, tagOffsetY + 0.5);
 
   // 4. Jammed or Holding Countdown Badge (stacked neatly beside the inner bus label)
   if (bus.jamTimer > 0) {
@@ -942,5 +1232,62 @@ function drawBus(
     ctx.fillText(countdownText, bx, by + 0.5);
   }
 
+  ctx.restore();
+}
+
+function drawLiveGpsUnit(
+  ctx: CanvasRenderingContext2D,
+  geo: TrackGeometry,
+  unit: LiveGpsUnit,
+  animTime: number,
+  isCompact: boolean
+) {
+  const pt = getTrackPoint(unit.trackPosition, geo);
+  const pulse = (animTime * 2.4) % 1;
+
+  ctx.save();
+  ctx.translate(pt.x, pt.y);
+
+  // Pulsing purple radar ring
+  ctx.beginPath();
+  ctx.arc(0, 0, 14 + pulse * 16, 0, Math.PI * 2);
+  ctx.strokeStyle = `rgba(168, 85, 247, ${(1 - pulse) * 0.85})`;
+  ctx.lineWidth = 2.6;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(0, 0, 13, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(147, 51, 234, 0.28)";
+  ctx.fill();
+  ctx.strokeStyle = "#9333EA";
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  // Inner satellite marker dot
+  ctx.beginPath();
+  ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+  ctx.fillStyle = "#A855F7";
+  ctx.fill();
+  ctx.strokeStyle = "#FFFFFF";
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  // Pulsing purple "LIVE GPS" pill badge
+  const label = isCompact ? "LIVE GPS" : `LIVE GPS • ${unit.busId}`;
+  ctx.font = "800 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  const bw = ctx.measureText(label).width + 12;
+  const by = -24;
+
+  drawRoundedRect(ctx, -bw / 2, by - 8, bw, 16, 8);
+  ctx.fillStyle = "#7E22CE";
+  ctx.fill();
+  ctx.strokeStyle = "#D8B4FE";
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+
+  ctx.fillStyle = "#FAF5FF";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, 0, by + 0.5);
   ctx.restore();
 }

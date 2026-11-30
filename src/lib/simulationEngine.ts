@@ -1,4 +1,58 @@
+import {
+  RLAction,
+  RLTelemetry,
+  TabularQLearningAgent,
+} from "@/lib/qLearningAgent";
+
 export type BusState = "MOVING" | "BOARDING" | "HOLDING";
+export type ControlMode = "uncontrolled" | "heuristic" | "rl";
+
+export interface CrossCorridorBus {
+  id: string;
+  /** Position along the Uttara (0) <-> Farmgate Hub (500) <-> Sadarghat (1000) corridor */
+  position: number;
+  /** +1 = Uttara -> Sadarghat, -1 = Sadarghat -> Uttara */
+  direction: 1 | -1;
+  speed: number;
+  state: "MOVING" | "TRANSFER_HOLD" | "JAMMED";
+  holdTimer: number;
+  passengers: number;
+  /** Prevents re-triggering transfer hold at Farmgate on the same pass */
+  passedHub: boolean;
+}
+
+export type AuditEventType =
+  | "BUNCHING_DETECTED"
+  | "AI_HOLD_TRIGGERED"
+  | "RL_ACTION_SELECTED"
+  | "LEAPFROG_INNER_LANE"
+  | "TRANSFER_SYNC_HOLD"
+  | "TRAFFIC_JAM_INJECTED";
+
+export interface AuditEvent {
+  id: number;
+  simTime: number;
+  type: AuditEventType;
+  busId: string;
+  message: string;
+  severity: "info" | "warn" | "critical" | "success";
+}
+
+export interface ReplayFrame {
+  simTime: number;
+  stops: BusStop[];
+  buses: Bus[];
+  crossBuses: CrossCorridorBus[];
+  metrics: SimulationMetrics;
+}
+
+export interface TransferHubTelemetry {
+  enabled: boolean;
+  transfersSynced: number;
+  activeSyncHold: boolean;
+  cascadingJamActive: boolean;
+  nextUttaraEta: number;
+}
 
 export interface PassengerDot {
   id: number;
@@ -66,6 +120,14 @@ export interface Bus {
   inBottleneck: boolean;
   /** Whether bus is currently slowed by safe-distance following */
   isQueuedBehindBus: boolean;
+  /** Lateral lane offset in [-1, +1]: +1 = Outer Stopping/Bus-Bay Lane, -1 = Inner Passing/Express Lane */
+  laneOffset: number;
+  /** Whether bus is actively shifted to the Inner Passing Lane to overtake/leapfrog a stopped bus */
+  isOvertaking: boolean;
+  /** Set by Q-Learning RL when LEAPFROG_PASS action is selected */
+  rlLeapfrogNext: boolean;
+  /** Last action chosen by Q-Learning RL agent for this bus */
+  lastRlAction: RLAction | null;
   /** Total holds executed by AI controller */
   holdCount: number;
 }
@@ -82,7 +144,9 @@ export interface BottleneckZone {
 export type ScenarioPresetId = "office_rush" | "rainy_dhaka" | "midnight_free";
 
 export interface SimulationConfig {
+  controlMode: ControlMode;
   isAiControlEnabled: boolean;
+  multiCorridorEnabled: boolean;
   passengerDemand: number; // multiplier: 0.4 to 3.0
   speedMultiplier: 1 | 2 | 5;
   baseSpeedMultiplier: number; // 0.65 (rainy) to 1.25 (midnight)
@@ -142,12 +206,16 @@ export interface SimulationMetrics {
 export interface SimulationSnapshot {
   stops: BusStop[];
   buses: Bus[];
+  crossBuses: CrossCorridorBus[];
   bottleneck: BottleneckZone;
   config: SimulationConfig;
   metrics: SimulationMetrics;
   history: TelemetryPoint[];
   trajectories: TrajectorySample[];
   aiImpact: AiImpactSummary;
+  rlTelemetry: RLTelemetry;
+  hubTelemetry: TransferHubTelemetry;
+  events: AuditEvent[];
 }
 
 export interface TrackGeometry {
@@ -234,7 +302,9 @@ export const DHAKA_BUS_FLEET: ReadonlyArray<{
 ];
 
 export const DEFAULT_CONFIG: SimulationConfig = {
+  controlMode: "uncontrolled",
   isAiControlEnabled: false,
+  multiCorridorEnabled: true,
   passengerDemand: 1.0,
   speedMultiplier: 1,
   baseSpeedMultiplier: 1.0,
@@ -330,14 +400,19 @@ export function forwardDistance(fromPos: number, toPos: number): number {
  * to match Dhaka's Mirpur-10 (North) -> Motijheel (South) corridor.
  */
 export function computeTrackGeometry(width: number, height: number): TrackGeometry {
-  const padX = Math.max(118, width * 0.22);
-  const padY = Math.max(58, height * 0.11);
-  const availW = Math.max(180, width - padX * 2);
-  const availH = Math.max(260, height - padY * 2);
+  const isCompact = width < 500;
+  const padX = isCompact
+    ? Math.max(76, width * 0.23)
+    : Math.max(118, width * 0.22);
+  const padY = isCompact
+    ? Math.max(46, height * 0.11)
+    : Math.max(58, height * 0.11);
+  const availW = Math.max(116, width - padX * 2);
+  const availH = Math.max(220, height - padY * 2);
 
   // Horizontal radius of top & bottom semicircles; keep wide enough for center HUD
   const radius = Math.min(availW / 2, availH * 0.28);
-  const straightLength = Math.max(80, availH - radius * 2);
+  const straightLength = Math.max(64, availH - radius * 2);
   const perimeter = 2 * straightLength + 2 * Math.PI * radius;
 
   return {
@@ -425,16 +500,24 @@ export function getTrackPoint(position: number, geo: TrackGeometry): TrackPoint 
 export class BusSimulationEngine {
   public stops: BusStop[] = [];
   public buses: Bus[] = [];
+  public crossBuses: CrossCorridorBus[] = [];
   public bottleneck: BottleneckZone;
   public config: SimulationConfig;
   public simTime = 0;
   public history: TelemetryPoint[] = [];
   public trajectories: TrajectorySample[] = [];
+  public events: AuditEvent[] = [];
+  public rlAgent: TabularQLearningAgent = new TabularQLearningAgent();
 
+  private nextEventId = 1;
+  private lastBunchedBusIds: Set<string> = new Set();
+  private lastOvertakingBusIds: Set<string> = new Set();
   private nextPassengerId = 1;
   private totalServed = 0;
   private cumulativeWaitSeconds = 0;
   private totalHoldsExecuted = 0;
+  private transfersSynced = 0;
+  private cascadingJamActive = false;
   private lastHistorySampleTime = -1;
   private lastTrajectorySampleTime = -1;
   private baseArrivalRatePerStop = 0.22; // passengers/sec at demand=1.0
@@ -456,7 +539,15 @@ export class BusSimulationEngine {
   };
 
   constructor(initialConfig?: Partial<SimulationConfig>) {
-    this.config = { ...DEFAULT_CONFIG, ...initialConfig };
+    const merged: SimulationConfig = { ...DEFAULT_CONFIG, ...initialConfig };
+    if (initialConfig?.controlMode) {
+      merged.isAiControlEnabled = initialConfig.controlMode !== "uncontrolled";
+    } else if (initialConfig?.isAiControlEnabled !== undefined) {
+      merged.controlMode = initialConfig.isAiControlEnabled
+        ? "heuristic"
+        : "uncontrolled";
+    }
+    this.config = merged;
     // Lower-right Farmgate southbound bottleneck section (between Bijoy Sarani and Motijheel)
     this.bottleneck = {
       name: "Farmgate Lower-Right Traffic Bottleneck",
@@ -474,10 +565,17 @@ export class BusSimulationEngine {
     this.totalServed = 0;
     this.cumulativeWaitSeconds = 0;
     this.totalHoldsExecuted = 0;
+    this.transfersSynced = 0;
+    this.cascadingJamActive = false;
     this.lastHistorySampleTime = -1;
     this.lastTrajectorySampleTime = -1;
     this.history = [];
     this.trajectories = [];
+    this.events = [];
+    this.nextEventId = 1;
+    this.lastBunchedBusIds.clear();
+    this.lastOvertakingBusIds.clear();
+    this.rlAgent.reset();
     this.uncontrolledStats = {
       elapsedSeconds: 0,
       boardedWaitSum: 0,
@@ -540,9 +638,57 @@ export class BusSimulationEngine {
         jamTimer: 0,
         inBottleneck: this.isInBottleneck(startPos),
         isQueuedBehindBus: false,
+        laneOffset: 0.75,
+        isOvertaking: false,
+        rlLeapfrogNext: false,
+        lastRlAction: null,
         holdCount: 0,
       };
     });
+
+    // Spawn 4 intersecting Uttara <-> Sadarghat buses crossing Farmgate Transfer Hub (pos 500)
+    this.crossBuses = [
+      {
+        id: "Uttara-01",
+        position: 140,
+        direction: 1,
+        speed: 26,
+        state: "MOVING",
+        holdTimer: 0,
+        passengers: 18,
+        passedHub: false,
+      },
+      {
+        id: "Uttara-02",
+        position: 620,
+        direction: 1,
+        speed: 26,
+        state: "MOVING",
+        holdTimer: 0,
+        passengers: 22,
+        passedHub: true,
+      },
+      {
+        id: "Uttara-03",
+        position: 860,
+        direction: -1,
+        speed: 26,
+        state: "MOVING",
+        holdTimer: 0,
+        passengers: 16,
+        passedHub: false,
+      },
+      {
+        id: "Uttara-04",
+        position: 360,
+        direction: -1,
+        speed: 26,
+        state: "MOVING",
+        holdTimer: 0,
+        passengers: 20,
+        passedHub: true,
+      },
+    ];
 
     this.recomputeHeadways();
     this.recordHistoryPoint();
@@ -550,7 +696,17 @@ export class BusSimulationEngine {
   }
 
   public updateConfig(partial: Partial<SimulationConfig>): void {
-    this.config = { ...this.config, ...partial };
+    const next = { ...this.config, ...partial };
+    if (partial.controlMode !== undefined) {
+      next.isAiControlEnabled = partial.controlMode !== "uncontrolled";
+    } else if (partial.isAiControlEnabled !== undefined) {
+      next.controlMode = partial.isAiControlEnabled
+        ? next.controlMode === "rl"
+          ? "rl"
+          : "heuristic"
+        : "uncontrolled";
+    }
+    this.config = next;
     this.bottleneck.enabled = this.config.bottleneckEnabled;
     this.bottleneck.speedFactor = this.config.bottleneckSpeedFactor;
   }
@@ -570,7 +726,32 @@ export class BusSimulationEngine {
     const chosen = pool[Math.floor(Math.random() * pool.length)];
     chosen.jamTimer = durationSeconds;
     chosen.speed = 0;
+    this.logEvent(
+      "TRAFFIC_JAM_INJECTED",
+      chosen.id,
+      `bus=${chosen.id} | stall=${durationSeconds.toFixed(1)}s -> shockwave_active`,
+      "critical"
+    );
     return chosen.id;
+  }
+
+  private logEvent(
+    type: AuditEventType,
+    busId: string,
+    message: string,
+    severity: AuditEvent["severity"]
+  ): void {
+    this.events.unshift({
+      id: this.nextEventId++,
+      simTime: this.simTime,
+      type,
+      busId,
+      message,
+      severity,
+    });
+    if (this.events.length > 100) {
+      this.events.pop();
+    }
   }
 
   /**
@@ -642,7 +823,8 @@ export class BusSimulationEngine {
       frontBusMap.set(current.id, front);
     }
 
-    // 4. Advance each bus state machine
+    // 4. Advance each bus state machine (with 2-lane smooth lateral interpolation)
+    const laneLerp = Math.min(1, dt * 6.5);
     for (const bus of this.buses) {
       bus.inBottleneck = this.isInBottleneck(bus.position);
 
@@ -650,16 +832,24 @@ export class BusSimulationEngine {
         bus.jamTimer = Math.max(0, bus.jamTimer - dt);
         bus.speed = 0;
         bus.isQueuedBehindBus = false;
+        bus.isOvertaking = false;
+        const targetLane = this.config.isAiControlEnabled ? 1.0 : 0.75;
+        bus.laneOffset += (targetLane - bus.laneOffset) * laneLerp;
         continue;
       }
 
       if (bus.state === "BOARDING") {
         bus.speed = 0;
         bus.isQueuedBehindBus = false;
+        bus.isOvertaking = false;
+        const targetLane = this.config.isAiControlEnabled ? 1.0 : 0.75;
+        bus.laneOffset += (targetLane - bus.laneOffset) * laneLerp;
         this.updateBoardingState(bus, dt);
       } else if (bus.state === "HOLDING") {
         bus.speed = 0;
         bus.isQueuedBehindBus = false;
+        bus.isOvertaking = false;
+        bus.laneOffset += (1.0 - bus.laneOffset) * laneLerp;
         this.updateHoldingState(bus, dt);
       } else {
         const frontBus = frontBusMap.get(bus.id)!;
@@ -667,14 +857,51 @@ export class BusSimulationEngine {
       }
     }
 
-    // 5. Refresh headways after movement
+    // 5. Advance Multi-Corridor Transfer Hub (Uttara <-> Sadarghat crossing at Farmgate)
+    if (this.config.multiCorridorEnabled) {
+      this.stepCrossCorridor(dt);
+    } else {
+      this.cascadingJamActive = false;
+    }
+
+    // 6. Refresh headways after movement
     this.recomputeHeadways();
 
-    // 6. Accumulate per-mode baseline stats for live AI Impact Summary
+    // 6. Accumulate per-mode baseline stats & detect state-change observability events
     const idealHeadway = this.getIdealHeadwaySeconds();
-    const bunchedNow = this.buses.filter(
-      (b) => b.headwayFront < idealHeadway * 0.45
-    ).length;
+    let bunchedNow = 0;
+    for (const b of this.buses) {
+      const isBunched = b.headwayFront < idealHeadway * 0.45;
+      if (isBunched) {
+        bunchedNow++;
+        if (!this.lastBunchedBusIds.has(b.id) && this.simTime > 3) {
+          this.lastBunchedBusIds.add(b.id);
+          const actionHint = this.config.isAiControlEnabled
+            ? "LEAPFROG_INNER_LANE"
+            : "BUMPER_QUEUE";
+          this.logEvent(
+            "BUNCHING_DETECTED",
+            b.id,
+            `bus=${b.id} | H_front=${b.headwayFront.toFixed(1)}s -> action=${actionHint}`,
+            "warn"
+          );
+        }
+      } else {
+        this.lastBunchedBusIds.delete(b.id);
+      }
+
+      if (b.isOvertaking && !this.lastOvertakingBusIds.has(b.id)) {
+        this.lastOvertakingBusIds.add(b.id);
+        this.logEvent(
+          "LEAPFROG_INNER_LANE",
+          b.id,
+          `bus=${b.id} | H_front=${b.headwayFront.toFixed(1)}s -> lane=INNER_EXPRESS`,
+          "info"
+        );
+      } else if (!b.isOvertaking) {
+        this.lastOvertakingBusIds.delete(b.id);
+      }
+    }
     let waitingCount = 0;
     let waitingSum = 0;
     for (const stop of this.stops) {
@@ -720,25 +947,124 @@ export class BusSimulationEngine {
         }
       }
 
-      // Transition out of BOARDING: check AI Headway Equalization
-      if (this.config.isAiControlEnabled) {
+      // Transition out of BOARDING: check Heuristic vs Q-Learning RL + Farmgate Transfer Sync
+      const mode = this.config.controlMode;
+      const isFarmgateStop = bus.currentStopId === 5;
+      let transferHoldSec = 0;
+
+      // Multi-Corridor Transfer Synchronization at Farmgate Hub (within 8s ETA of Uttara bus)
+      if (
+        this.config.multiCorridorEnabled &&
+        isFarmgateStop &&
+        mode !== "uncontrolled"
+      ) {
+        const nextCrossEta = this.getNearestCrossBusEtaToFarmgate();
+        if (nextCrossEta > 0.4 && nextCrossEta <= 8.0) {
+          transferHoldSec = Math.min(8.0, nextCrossEta);
+        }
+      }
+
+      if (mode === "heuristic") {
         this.recomputeHeadways();
         const idealHeadway = this.getIdealHeadwaySeconds();
         const hFront = bus.headwayFront;
         const hBack = bus.headwayBack;
+        let holdTime = transferHoldSec;
 
         if (hFront < idealHeadway && hBack > hFront) {
           const rawHold = this.config.alpha * ((hFront + hBack) / 2 - hFront);
-          const holdTime = Math.min(this.config.maxHoldTime, Math.max(0, rawHold));
+          holdTime = Math.max(
+            holdTime,
+            Math.min(this.config.maxHoldTime, Math.max(0, rawHold))
+          );
+        }
 
-          if (holdTime >= 0.4) {
-            bus.state = "HOLDING";
-            bus.stateTimer = holdTime;
-            bus.stateTotalDuration = holdTime;
-            bus.holdCount += 1;
-            this.totalHoldsExecuted += 1;
-            return;
+        if (holdTime >= 0.4) {
+          bus.state = "HOLDING";
+          bus.stateTimer = holdTime;
+          bus.stateTotalDuration = holdTime;
+          bus.holdCount += 1;
+          this.totalHoldsExecuted += 1;
+          if (transferHoldSec >= 0.4) {
+            this.transfersSynced += 1;
+            this.logEvent(
+              "TRANSFER_SYNC_HOLD",
+              bus.id,
+              `bus=${bus.id} | hub=Farmgate | hold=${holdTime.toFixed(1)}s -> uttara_transfer_sync`,
+              "success"
+            );
+          } else {
+            this.logEvent(
+              "AI_HOLD_TRIGGERED",
+              bus.id,
+              `bus=${bus.id} | H_front=${hFront.toFixed(1)}s H_back=${hBack.toFixed(1)}s -> hold=${holdTime.toFixed(1)}s`,
+              "info"
+            );
           }
+          return;
+        }
+      } else if (mode === "rl") {
+        this.recomputeHeadways();
+        const idealHeadway = this.getIdealHeadwaySeconds();
+        const nextStopIdx = ((bus.currentStopId ?? 0) + 1) % this.stops.length;
+        const upcomingQueue =
+          this.stops[nextStopIdx]?.waitingPassengers.length ?? 0;
+        const metricsNow = this.getMetrics();
+        const transferBonus = transferHoldSec >= 0.4 ? 0.5 : 0;
+
+        const action = this.rlAgent.stepDecision(
+          bus.id,
+          {
+            headwayFront: bus.headwayFront,
+            headwayBack: bus.headwayBack,
+            idealHeadway,
+            upcomingQueue,
+          },
+          metricsNow.headwayCv,
+          metricsNow.avgWaitTime,
+          transferBonus
+        );
+        bus.lastRlAction = action;
+
+        let holdTime = transferHoldSec;
+        if (action === "HOLD_5S") {
+          holdTime = Math.max(holdTime, Math.min(this.config.maxHoldTime, 5.0));
+        } else if (action === "HOLD_10S") {
+          holdTime = Math.max(holdTime, Math.min(this.config.maxHoldTime, 10.0));
+        } else if (action === "LEAPFROG_PASS") {
+          bus.rlLeapfrogNext = true;
+        }
+
+        if (holdTime >= 0.4) {
+          bus.state = "HOLDING";
+          bus.stateTimer = holdTime;
+          bus.stateTotalDuration = holdTime;
+          bus.holdCount += 1;
+          this.totalHoldsExecuted += 1;
+          if (transferHoldSec >= 0.4) {
+            this.transfersSynced += 1;
+            this.logEvent(
+              "TRANSFER_SYNC_HOLD",
+              bus.id,
+              `bus=${bus.id} | hub=Farmgate | hold=${holdTime.toFixed(1)}s -> uttara_transfer_sync`,
+              "success"
+            );
+          } else {
+            this.logEvent(
+              "RL_ACTION_SELECTED",
+              bus.id,
+              `bus=${bus.id} | H_front=${bus.headwayFront.toFixed(1)}s -> action=${action} (${holdTime.toFixed(1)}s)`,
+              "success"
+            );
+          }
+          return;
+        } else if (action === "LEAPFROG_PASS") {
+          this.logEvent(
+            "RL_ACTION_SELECTED",
+            bus.id,
+            `bus=${bus.id} | H_front=${bus.headwayFront.toFixed(1)}s -> action=LEAPFROG_PASS`,
+            "info"
+          );
         }
       }
 
@@ -770,14 +1096,76 @@ export class BusSimulationEngine {
     }
   }
 
+  private isBusStopped(bus: Bus): boolean {
+    return (
+      bus.state === "BOARDING" ||
+      bus.state === "HOLDING" ||
+      bus.jamTimer > 0
+    );
+  }
+
   private updateMovingState(bus: Bus, frontBus: Bus, dt: number): void {
     const speedFactor = bus.inBottleneck ? this.bottleneck.speedFactor : 1.0;
     const targetSpeed =
       bus.baseSpeed * this.config.baseSpeedMultiplier * speedFactor;
+    const laneLerp = Math.min(1, dt * 6.5);
 
-    // Distance to the bus immediately ahead
-    const distToFront = forwardDistance(bus.position, frontBus.position);
-    const maxStepAllowed = Math.max(0, distToFront - this.config.minSafeDistance);
+    let maxStepAllowed = Infinity;
+
+    if (!this.config.isAiControlEnabled) {
+      // Uncontrolled Mode: strictly single outer lane, queue bumper-to-bumper behind stopped buses
+      bus.isOvertaking = false;
+      bus.laneOffset += (0.75 - bus.laneOffset) * laneLerp;
+      const distToFront = forwardDistance(bus.position, frontBus.position);
+      maxStepAllowed = Math.max(0, distToFront - this.config.minSafeDistance);
+    } else {
+      // AI Headway Control Mode: 2-Lane Corridor with Smart Overtaking & Stop-Skipping (Leapfrogging)
+      let shouldOvertake = false;
+      let nearestMovingDist = Infinity;
+
+      for (const other of this.buses) {
+        if (other.id === bus.id) continue;
+        const dAhead = forwardDistance(bus.position, other.position);
+        const dBehind = forwardDistance(other.position, bus.position);
+
+        if (this.isBusStopped(other)) {
+          // Shift into Inner Passing Lane when approaching or passing beside a stopped/holding bus
+          if (dAhead <= 64 || dBehind <= 22) {
+            shouldOvertake = true;
+          }
+        } else {
+          // Still maintain safe distance from moving buses ahead in the express/travel flow
+          if (dAhead < nearestMovingDist) {
+            nearestMovingDist = dAhead;
+          }
+        }
+      }
+
+      bus.isOvertaking = shouldOvertake;
+
+      // Determine smooth lateral target lane
+      let targetLane = 0.7;
+      if (shouldOvertake) {
+        targetLane = -1.0; // Inner Passing / Express Lane
+      } else {
+        // Pull into Outer Bus-Bay Lane (+1.0) when approaching an unoccupied stop
+        for (const stop of this.stops) {
+          if (stop.id === bus.lastStopId) continue;
+          if (forwardDistance(bus.position, stop.position) <= 26) {
+            targetLane = 1.0;
+            break;
+          }
+        }
+      }
+      bus.laneOffset += (targetLane - bus.laneOffset) * laneLerp;
+
+      if (nearestMovingDist < Infinity) {
+        maxStepAllowed = Math.max(
+          0,
+          nearestMovingDist - this.config.minSafeDistance
+        );
+      }
+    }
 
     let desiredStep = targetSpeed * dt;
     if (desiredStep >= maxStepAllowed) {
@@ -809,11 +1197,35 @@ export class BusSimulationEngine {
       }
     }
 
+    // Stop-Skipping / Leapfrogging in Heuristic or Q-Learning RL Mode:
+    // If another bus is currently boarding or holding at this stop, OR RL selected LEAPFROG_PASS on a low-queue stop, skip it in the Inner Passing Lane
+    if (reachedStop && this.config.isAiControlEnabled) {
+      const stopOccupied = this.buses.some(
+        (other) =>
+          other.id !== bus.id &&
+          other.currentStopId === reachedStop!.id &&
+          (other.state === "BOARDING" || other.state === "HOLDING")
+      );
+      const rlSkip =
+        this.config.controlMode === "rl" &&
+        bus.rlLeapfrogNext &&
+        reachedStop.waitingPassengers.length <= 4;
+
+      if (stopOccupied || rlSkip) {
+        bus.position = nextPos;
+        bus.lastStopId = reachedStop.id;
+        bus.isOvertaking = true;
+        if (rlSkip) bus.rlLeapfrogNext = false;
+        return;
+      }
+    }
+
     if (reachedStop) {
-      // Snap cleanly to stop and enter BOARDING state
+      // Snap cleanly to stop in Outer Bus-Bay Lane and enter BOARDING state
       bus.position = reachedStop.position;
       bus.speed = 0;
       bus.state = "BOARDING";
+      bus.isOvertaking = false;
       bus.currentStopId = reachedStop.id;
       bus.lastStopId = null;
 
@@ -1070,6 +1482,120 @@ export class BusSimulationEngine {
     };
   }
 
+  private getNearestCrossBusEtaToFarmgate(): number {
+    let minEta = Infinity;
+    const baseCrossSpeed = 26 * this.config.baseSpeedMultiplier;
+    for (const cb of this.crossBuses) {
+      const approaching =
+        (cb.direction === 1 && cb.position < 500) ||
+        (cb.direction === -1 && cb.position > 500);
+      if (!approaching) continue;
+      const dist = Math.abs(500 - cb.position);
+      const eta = dist / Math.max(4, cb.speed || baseCrossSpeed);
+      if (eta < minEta) minEta = eta;
+    }
+    return minEta;
+  }
+
+  private getNearestMainBusEtaToFarmgate(): number {
+    let minEta = Infinity;
+    const farmgatePos = 415;
+    const cruise = BUS_BASE_SPEED * this.config.baseSpeedMultiplier;
+    for (const bus of this.buses) {
+      const dist = forwardDistance(bus.position, farmgatePos);
+      if (dist > 0.5 && dist < 240) {
+        const eta = dist / Math.max(4, bus.speed || cruise * 0.6);
+        if (eta < minEta) minEta = eta;
+      }
+    }
+    return minEta;
+  }
+
+  private stepCrossCorridor(dt: number): void {
+    // Detect cascading congestion at Farmgate Transfer Hub if a main bus is jammed or stacked near Farmgate
+    const mainBusesNearFarmgate = this.buses.filter(
+      (b) =>
+        (b.position >= 355 && b.position <= 465 && b.jamTimer > 0) ||
+        (b.position >= 375 && b.position <= 445 && b.isQueuedBehindBus)
+    ).length;
+    this.cascadingJamActive = mainBusesNearFarmgate >= 1;
+
+    const baseCrossSpeed = 26 * this.config.baseSpeedMultiplier;
+
+    for (const cb of this.crossBuses) {
+      const inHubZone = cb.position >= 435 && cb.position <= 565;
+
+      if (cb.state === "TRANSFER_HOLD") {
+        cb.holdTimer -= dt;
+        cb.speed = 0;
+        if (cb.holdTimer <= 0 || this.config.controlMode === "uncontrolled") {
+          cb.state = "MOVING";
+          cb.holdTimer = 0;
+          cb.passedHub = true;
+        }
+        continue;
+      }
+
+      const speedMult =
+        inHubZone && this.cascadingJamActive ? 0.38 : 1.0;
+      cb.speed = baseCrossSpeed * speedMult;
+      cb.state = inHubZone && this.cascadingJamActive ? "JAMMED" : "MOVING";
+
+      const prevPos = cb.position;
+      const nextPos = prevPos + cb.direction * cb.speed * dt;
+
+      // Check crossing Farmgate Transfer Hub (pos = 500)
+      const crossedHub =
+        !cb.passedHub &&
+        ((cb.direction === 1 && prevPos < 500 && nextPos >= 500) ||
+          (cb.direction === -1 && prevPos > 500 && nextPos <= 500));
+
+      if (crossedHub) {
+        cb.position = 500;
+        cb.passedHub = true;
+
+        // Coordinate transfer hold if a main corridor bus is approaching Farmgate within 8 seconds
+        if (this.config.controlMode !== "uncontrolled") {
+          const mainEta = this.getNearestMainBusEtaToFarmgate();
+          if (mainEta > 0.4 && mainEta <= 8.0) {
+            cb.state = "TRANSFER_HOLD";
+            cb.holdTimer = Math.min(6.5, mainEta);
+            cb.speed = 0;
+            this.transfersSynced += 1;
+            continue;
+          }
+        }
+      } else {
+        cb.position = nextPos;
+      }
+
+      // Bounce cleanly at corridor terminals (0 = Uttara, 1000 = Sadarghat)
+      if (cb.position >= 1000) {
+        cb.position = 1000;
+        cb.direction = -1;
+        cb.passedHub = false;
+      } else if (cb.position <= 0) {
+        cb.position = 0;
+        cb.direction = 1;
+        cb.passedHub = false;
+      }
+    }
+  }
+
+  public getHubTelemetry(): TransferHubTelemetry {
+    const activeSyncHold =
+      this.crossBuses.some((c) => c.state === "TRANSFER_HOLD") ||
+      this.buses.some((b) => b.state === "HOLDING" && b.currentStopId === 5);
+    const eta = this.getNearestCrossBusEtaToFarmgate();
+    return {
+      enabled: this.config.multiCorridorEnabled,
+      transfersSynced: this.transfersSynced,
+      activeSyncHold,
+      cascadingJamActive: this.cascadingJamActive,
+      nextUttaraEta: Number.isFinite(eta) ? eta : 0,
+    };
+  }
+
   public getSnapshot(): SimulationSnapshot {
     return {
       stops: this.stops.map((s) => ({
@@ -1077,12 +1603,16 @@ export class BusSimulationEngine {
         waitingPassengers: [...s.waitingPassengers],
       })),
       buses: this.buses.map((b) => ({ ...b })),
+      crossBuses: this.crossBuses.map((c) => ({ ...c })),
       bottleneck: { ...this.bottleneck },
       config: { ...this.config },
       metrics: this.getMetrics(),
       history: [...this.history],
       trajectories: [...this.trajectories],
       aiImpact: this.getAiImpactSummary(),
+      rlTelemetry: this.rlAgent.getTelemetry(),
+      hubTelemetry: this.getHubTelemetry(),
+      events: [...this.events],
     };
   }
 }

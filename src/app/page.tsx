@@ -4,34 +4,49 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertOctagon,
+  BarChart3,
   BookOpen,
+  Brain,
   Clock,
   CloudRain,
   Cpu,
   Gauge,
+  GitMerge,
   Moon,
   Pause,
   Play,
   RotateCcw,
   Sliders,
+  Smartphone,
   Sparkles,
   Sun,
   Sunrise,
   TrendingDown,
   Zap,
 } from "lucide-react";
+import type { LiveGpsUnit } from "@/app/api/telemetry/route";
 import { SimulationCanvas } from "@/components/SimulationCanvas";
 import { HeadwayVarianceChart } from "@/components/HeadwayVarianceChart";
 import { TimeSpaceDiagram } from "@/components/TimeSpaceDiagram";
 import { DriverHudWidget } from "@/components/DriverHudWidget";
 import { AlgorithmModal } from "@/components/AlgorithmModal";
+import { BenchmarkModal } from "@/components/BenchmarkModal";
+import { LiveGpsModal } from "@/components/LiveGpsModal";
+import { ObservabilityDrawer } from "@/components/ObservabilityDrawer";
+import {
+  BenchmarkReport,
+  runMonteCarloBenchmark,
+} from "@/lib/benchmarkRunner";
 import {
   BusSimulationEngine,
+  ControlMode,
   DEFAULT_CONFIG,
+  ReplayFrame,
   SCENARIO_PRESETS,
   ScenarioPresetId,
   SimulationConfig,
   SimulationSnapshot,
+  forwardDistance,
 } from "@/lib/simulationEngine";
 
 function formatSimClock(seconds: number): string {
@@ -143,6 +158,16 @@ export default function KotoDurDashboard() {
     null
   );
   const [isAlgoModalOpen, setIsAlgoModalOpen] = useState(false);
+  const [isLiveGpsModalOpen, setIsLiveGpsModalOpen] = useState(false);
+  const [liveGpsUnits, setLiveGpsUnits] = useState<LiveGpsUnit[]>([]);
+  const [replayBuffer, setReplayBuffer] = useState<ReplayFrame[]>([]);
+  const [replayIndex, setReplayIndex] = useState<number | null>(null);
+  const lastReplayCaptureRef = useRef<number>(-1);
+  const [isBenchmarkOpen, setIsBenchmarkOpen] = useState(false);
+  const [isBenchmarkRunning, setIsBenchmarkRunning] = useState(false);
+  const [benchmarkProgress, setBenchmarkProgress] = useState(0);
+  const [benchmarkReport, setBenchmarkReport] =
+    useState<BenchmarkReport | null>(null);
   const [hasCustomLogo, setHasCustomLogo] = useState(false);
   const [lastJamNotice, setLastJamNotice] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<SimulationSnapshot>(() =>
@@ -187,9 +212,100 @@ export default function KotoDurDashboard() {
     });
   }, []);
 
+  // Subscribe to distributed /api/telemetry SSE stream for live mobile GPS buses
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const es = new EventSource("/api/telemetry?stream=1");
+    es.onmessage = (ev) => {
+      try {
+        const parsed = JSON.parse(ev.data);
+        if (Array.isArray(parsed?.units)) {
+          setLiveGpsUnits(parsed.units);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+    return () => {
+      es.close();
+    };
+  }, []);
+
+  // Push live PROCEED / HOLD / LEAPFROG dispatch commands back to connected /driver smartphones
+  useEffect(() => {
+    if (liveGpsUnits.length === 0) return;
+    const timer = setInterval(() => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const mode = engine.config.controlMode;
+
+      for (const unit of liveGpsUnits) {
+        let nearestAhead = Infinity;
+        let leadBusStopped = false;
+        for (const b of engine.buses) {
+          const d = forwardDistance(unit.trackPosition, b.position);
+          if (d < nearestAhead) {
+            nearestAhead = d;
+            leadBusStopped = b.state === "BOARDING" || b.state === "HOLDING";
+          }
+        }
+
+        let command: "PROCEED" | "HOLD" | "LEAPFROG" = "PROCEED";
+        let holdSeconds = 0;
+        let reason = "Corridor headway balanced";
+
+        if (mode !== "uncontrolled" && nearestAhead < 70 && leadBusStopped) {
+          command = "LEAPFROG";
+          reason = "Lead bus stopped ahead — shift to Inner Express Lane";
+        } else if (mode !== "uncontrolled" && nearestAhead < 95) {
+          command = "HOLD";
+          holdSeconds = 6;
+          reason = "Closing gap to lead bus — hold briefly at next stop";
+        }
+
+        if (command !== unit.command) {
+          void fetch("/api/telemetry", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              type: "command",
+              busId: unit.busId,
+              command,
+              holdSeconds,
+              reason,
+            }),
+          }).catch(() => {});
+        }
+      }
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [liveGpsUnits]);
+
+  const handleSnapshot = useCallback((nextSnap: SimulationSnapshot) => {
+    setSnapshot(nextSnap);
+    // Capture 1 frame per simulated second into 60-second Time-Travel Replay ring buffer
+    if (nextSnap.metrics.simTime - lastReplayCaptureRef.current >= 1.0) {
+      lastReplayCaptureRef.current = nextSnap.metrics.simTime;
+      const frame: ReplayFrame = {
+        simTime: nextSnap.metrics.simTime,
+        stops: nextSnap.stops,
+        buses: nextSnap.buses,
+        crossBuses: nextSnap.crossBuses,
+        metrics: nextSnap.metrics,
+      };
+      setReplayBuffer((prev) => {
+        const next = [...prev, frame];
+        return next.length > 60 ? next.slice(next.length - 60) : next;
+      });
+    }
+  }, []);
+
   const handleReset = useCallback(() => {
     engineRef.current?.reset();
     setLastJamNotice(null);
+    setReplayIndex(null);
+    setReplayBuffer([]);
+    lastReplayCaptureRef.current = -1;
     if (engineRef.current) {
       setSnapshot(engineRef.current.getSnapshot());
     }
@@ -210,10 +326,50 @@ export default function KotoDurDashboard() {
     if (busId) setSelectedBusId(busId);
   }, []);
 
+  const handleSetControlMode = useCallback(
+    (mode: ControlMode) => {
+      updateEngineConfig({
+        controlMode: mode,
+        isAiControlEnabled: mode !== "uncontrolled",
+      });
+    },
+    [updateEngineConfig]
+  );
+
+  const handleRunBenchmark = useCallback(async () => {
+    setIsBenchmarkOpen(true);
+    setIsBenchmarkRunning(true);
+    setBenchmarkProgress(0);
+    const report = await runMonteCarloBenchmark(
+      {
+        passengerDemand: config.passengerDemand,
+        alpha: config.alpha,
+        multiCorridorEnabled: config.multiCorridorEnabled,
+        bottleneckEnabled: config.bottleneckEnabled,
+        bottleneckSpeedFactor: config.bottleneckSpeedFactor,
+        baseSpeedMultiplier: config.baseSpeedMultiplier,
+      },
+      1000,
+      setBenchmarkProgress
+    );
+    setBenchmarkReport(report);
+    setIsBenchmarkRunning(false);
+  }, [config]);
+
   const isDark = theme === "dark";
-  const { metrics, buses, stops, history, trajectories, aiImpact } = snapshot;
+  const {
+    metrics,
+    buses,
+    stops,
+    history,
+    trajectories,
+    aiImpact,
+    rlTelemetry,
+    hubTelemetry,
+  } = snapshot;
   const avgWaitMins = metrics.avgWaitTime / 60;
-  const isAi = config.isAiControlEnabled;
+  const controlMode = config.controlMode;
+  const isAi = controlMode !== "uncontrolled";
 
   const cardSurface = isDark
     ? "border-slate-800 bg-[#0b1220]"
@@ -221,13 +377,13 @@ export default function KotoDurDashboard() {
 
   return (
     <div
-      className={`min-h-screen transition-colors duration-200 ${
+      className={`min-h-screen overflow-x-hidden transition-colors duration-200 ${
         isDark
           ? "bg-[#0F172A] text-slate-100 selection:bg-[#06B6D4]/30 selection:text-cyan-100"
           : "bg-[#F8FAFC] text-[#0F172A] selection:bg-cyan-500/20"
       }`}
     >
-      {/* Top Engineering Header */}
+      {/* Responsive Engineering Header */}
       <header
         className={`sticky top-0 z-30 border-b backdrop-blur-md ${
           isDark
@@ -235,22 +391,22 @@ export default function KotoDurDashboard() {
             : "border-slate-200 bg-white/95"
         }`}
       >
-        <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
-          {/* Brand Identity: uses /logo.png when available, otherwise crisp inline Road-K SVG */}
-          <div className="flex min-w-0 flex-col">
+        <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 sm:px-6">
+          {/* Brand Identity (Top-Left on Mobile & Desktop) */}
+          <div className="order-1 flex min-w-0 flex-col">
             {hasCustomLogo ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
                 src="/logo.png"
                 alt="KotoDur"
                 onError={() => setHasCustomLogo(false)}
-                className="h-9 w-auto max-w-[168px] object-contain"
+                className="h-8 w-auto max-w-[150px] object-contain sm:h-9 sm:max-w-[168px]"
               />
             ) : (
               <KotoDurInlineLogo isDark={isDark} />
             )}
             <p
-              className={`truncate pl-0.5 text-[11px] ${
+              className={`hidden truncate pl-0.5 text-[11px] sm:block ${
                 isDark ? "text-slate-400" : "text-slate-500"
               }`}
             >
@@ -258,81 +414,41 @@ export default function KotoDurDashboard() {
             </p>
           </div>
 
-          {/* Center-Right: Prominent Master Toggle Switch */}
-          <div
-            className={`flex items-center gap-2 rounded-xl border p-1 shadow-sm ${
-              isDark
-                ? "border-slate-800 bg-[#0b1220]"
-                : "border-slate-200 bg-slate-100"
-            }`}
-          >
+          {/* Utility Buttons: Top-Right on Mobile, Right on Desktop */}
+          <div className="order-2 flex items-center gap-1.5 sm:gap-2 md:order-3">
             <button
               type="button"
-              onClick={() => updateEngineConfig({ isAiControlEnabled: false })}
-              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition sm:px-3 sm:text-xs ${
-                !isAi
-                  ? "bg-[#F59E0B] text-slate-950 shadow-sm shadow-amber-500/20"
+              onClick={() => setIsLiveGpsModalOpen(true)}
+              aria-label="Open Live GPS Driver Link"
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
+                liveGpsUnits.length > 0
+                  ? "border-violet-500/60 bg-violet-600/15 text-violet-600 dark:text-violet-300"
                   : isDark
-                    ? "text-slate-400 hover:text-slate-200"
-                    : "text-slate-600 hover:text-slate-900"
+                    ? "border-slate-700 bg-slate-900 text-slate-200 hover:border-violet-500/60 hover:text-violet-300"
+                    : "border-slate-200 bg-white text-slate-700 hover:border-violet-400 hover:text-violet-700"
               }`}
             >
-              <AlertOctagon className="h-3.5 w-3.5 shrink-0" />
-              <span className="whitespace-nowrap">
-                Uncontrolled (Dhaka Chaos)
-              </span>
+              <Smartphone className="h-4 w-4 shrink-0 text-violet-500" />
+              <span className="hidden xl:inline">Live GPS Link</span>
+              {liveGpsUnits.length > 0 && (
+                <span className="rounded-full bg-violet-600 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+                  {liveGpsUnits.length}
+                </span>
+              )}
             </button>
 
-            <button
-              type="button"
-              role="switch"
-              aria-checked={isAi}
-              aria-label="Toggle AI Headway Control"
-              onClick={() => updateEngineConfig({ isAiControlEnabled: !isAi })}
-              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
-                isAi
-                  ? "border-[#06B6D4]/60 bg-[#06B6D4]/25"
-                  : "border-[#F59E0B]/60 bg-[#F59E0B]/20"
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full shadow transition-transform ${
-                  isAi
-                    ? "translate-x-5 bg-[#06B6D4]"
-                    : "translate-x-1 bg-[#F59E0B]"
-                }`}
-              />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => updateEngineConfig({ isAiControlEnabled: true })}
-              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition sm:px-3 sm:text-xs ${
-                isAi
-                  ? "bg-[#06B6D4] text-slate-950 shadow-sm shadow-cyan-500/25"
-                  : isDark
-                    ? "text-slate-400 hover:text-slate-200"
-                    : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              <Cpu className="h-3.5 w-3.5 shrink-0" />
-              <span className="whitespace-nowrap">AI Headway Control</span>
-            </button>
-          </div>
-
-          {/* Utility Buttons: Algorithm & Math Modal + Light/Dark Toggle */}
-          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setIsAlgoModalOpen(true)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+              aria-label="Open Algorithm and Math guide"
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
                 isDark
                   ? "border-slate-700 bg-slate-900 text-slate-200 hover:border-[#06B6D4]/60 hover:text-[#06B6D4]"
                   : "border-slate-200 bg-white text-slate-700 hover:border-cyan-400 hover:text-cyan-700"
               }`}
             >
-              <BookOpen className="h-3.5 w-3.5 text-[#06B6D4]" />
-              Algorithm &amp; Math
+              <BookOpen className="h-4 w-4 shrink-0 text-[#06B6D4]" />
+              <span className="hidden sm:inline">Algorithm &amp; Math</span>
             </button>
 
             <button
@@ -340,7 +456,7 @@ export default function KotoDurDashboard() {
               onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
               aria-label="Toggle Light or Dark mode"
               title="Toggle Light / Dark theme"
-              className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition ${
+              className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border transition ${
                 isDark
                   ? "border-slate-700 bg-slate-900 text-[#F59E0B] hover:bg-slate-800"
                   : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
@@ -353,13 +469,88 @@ export default function KotoDurDashboard() {
               )}
             </button>
           </div>
+
+          {/* 3-Way Segmented Control: Uncontrolled vs Heuristic vs Q-Learning RL */}
+          <div
+            className={`order-3 grid w-full grid-cols-3 gap-1 rounded-xl border p-1 shadow-sm md:order-2 md:flex md:w-auto md:items-center ${
+              isDark
+                ? "border-slate-800 bg-[#0b1220]"
+                : "border-slate-200 bg-slate-100"
+            }`}
+            role="radiogroup"
+            aria-label="Bus Headway Control Mode"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={controlMode === "uncontrolled"}
+              onClick={() => handleSetControlMode("uncontrolled")}
+              className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[10.5px] font-bold transition md:min-h-[34px] md:px-3 md:text-xs ${
+                controlMode === "uncontrolled"
+                  ? "bg-[#F59E0B] text-slate-950 shadow-sm shadow-amber-500/20"
+                  : isDark
+                    ? "text-slate-400 hover:text-slate-200"
+                    : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <AlertOctagon className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                <span className="sm:hidden">Chaos</span>
+                <span className="hidden sm:inline">Uncontrolled (Chaos)</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={controlMode === "heuristic"}
+              onClick={() => handleSetControlMode("heuristic")}
+              className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[10.5px] font-bold transition md:min-h-[34px] md:px-3 md:text-xs ${
+                controlMode === "heuristic"
+                  ? "bg-[#06B6D4] text-slate-950 shadow-sm shadow-cyan-500/25"
+                  : isDark
+                    ? "text-slate-400 hover:text-slate-200"
+                    : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <Cpu className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                <span className="sm:hidden">Heuristic</span>
+                <span className="hidden sm:inline">
+                  Heuristic Control (Formula)
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={controlMode === "rl"}
+              onClick={() => handleSetControlMode("rl")}
+              className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[10.5px] font-bold transition md:min-h-[34px] md:px-3 md:text-xs ${
+                controlMode === "rl"
+                  ? "bg-violet-600 text-white shadow-sm shadow-violet-500/30"
+                  : isDark
+                    ? "text-slate-400 hover:text-slate-200"
+                    : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <Brain className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                <span className="sm:hidden">Q-RL</span>
+                <span className="hidden sm:inline">
+                  Q-Learning RL (Adaptive)
+                </span>
+              </span>
+            </button>
+          </div>
         </div>
       </header>
 
-      {/* Main 3-Column Engineering Control Room Layout */}
-      <main className="mx-auto grid max-w-[1680px] grid-cols-1 gap-4 p-4 sm:p-5 lg:grid-cols-12">
-        {/* LEFT CONTROL PANEL */}
-        <aside className="flex flex-col gap-4 lg:col-span-3">
+      {/* Responsive Grid: Mobile 1-col (Canvas -> Controls -> Telemetry) | Tablet 2-col (Canvas top, Controls+Telemetry below) | Desktop 3-col (3-6-3) */}
+      <main className="mx-auto grid max-w-[1680px] grid-cols-1 gap-4 p-3 sm:p-5 md:grid-cols-2 lg:grid-cols-12">
+        {/* LEFT CONTROL PANEL (Mobile: 2nd | Tablet: Bottom-Left | Desktop: Left 3 cols) */}
+        <aside className="order-2 flex flex-col gap-4 md:col-span-1 lg:order-1 lg:col-span-3">
           {/* Playback & Speed Controls */}
           <div className={`rounded-2xl border p-4 ${cardSurface}`}>
             <div className="mb-3 flex items-center justify-between">
@@ -401,7 +592,7 @@ export default function KotoDurDashboard() {
                     key={spd}
                     type="button"
                     onClick={() => updateEngineConfig({ speedMultiplier: spd })}
-                    className={`rounded-lg py-1.5 font-mono text-xs font-bold transition ${
+                    className={`min-h-[40px] rounded-lg py-1.5 font-mono text-xs font-bold transition md:min-h-[34px] ${
                       config.speedMultiplier === spd
                         ? "bg-[#06B6D4] text-slate-950 shadow-sm shadow-cyan-500/20"
                         : isDark
@@ -419,7 +610,7 @@ export default function KotoDurDashboard() {
               <button
                 type="button"
                 onClick={() => setIsPaused((p) => !p)}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl border py-2 text-xs font-bold transition ${
+                className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border py-2 text-xs font-bold transition ${
                   isPaused
                     ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25"
                     : isDark
@@ -441,7 +632,7 @@ export default function KotoDurDashboard() {
               <button
                 type="button"
                 onClick={handleReset}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl border py-2 text-xs font-bold transition ${
+                className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border py-2 text-xs font-bold transition ${
                   isDark
                     ? "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-600 hover:bg-slate-800 hover:text-white"
                     : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
@@ -490,7 +681,7 @@ export default function KotoDurDashboard() {
                     key={id}
                     type="button"
                     onClick={() => handleApplyPreset(id)}
-                    className={`flex items-center justify-between rounded-xl border px-3 py-2 text-left transition ${
+                    className={`flex min-h-[44px] items-center justify-between rounded-xl border px-3 py-2 text-left transition ${
                       isSelected
                         ? "border-[#06B6D4] bg-[#06B6D4]/12"
                         : isDark
@@ -600,6 +791,83 @@ export default function KotoDurDashboard() {
             </div>
           </div>
 
+          {/* Multi-Corridor Transfer Hub Control (Uttara <-> Sadarghat) */}
+          <div className={`rounded-2xl border p-4 ${cardSurface}`}>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <GitMerge className="h-4 w-4 text-violet-500" />
+                <div>
+                  <h2
+                    className={`text-xs font-bold uppercase tracking-wider ${
+                      isDark ? "text-slate-300" : "text-slate-700"
+                    }`}
+                  >
+                    Multi-Corridor Hub
+                  </h2>
+                  <p className="text-[10px] text-slate-400">
+                    Uttara ⇄ Sadarghat @ Farmgate
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={config.multiCorridorEnabled}
+                onClick={() =>
+                  updateEngineConfig({
+                    multiCorridorEnabled: !config.multiCorridorEnabled,
+                  })
+                }
+                className={`min-h-[34px] rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold transition ${
+                  config.multiCorridorEnabled
+                    ? "bg-violet-600 text-white"
+                    : isDark
+                      ? "bg-slate-800 text-slate-400"
+                      : "bg-slate-200 text-slate-600"
+                }`}
+              >
+                {config.multiCorridorEnabled ? "ON" : "OFF"}
+              </button>
+            </div>
+
+            {config.multiCorridorEnabled && (
+              <div
+                className={`mt-3 grid grid-cols-2 gap-2 rounded-xl border p-2.5 font-mono text-[10.5px] ${
+                  isDark
+                    ? "border-slate-800 bg-[#0F172A]/80"
+                    : "border-slate-200 bg-slate-50"
+                }`}
+              >
+                <div>
+                  <div className="text-[9.5px] text-slate-400">
+                    Transfers Synced
+                  </div>
+                  <div className="font-bold text-emerald-500">
+                    {hubTelemetry.transfersSynced}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9.5px] text-slate-400">Hub Status</div>
+                  <div
+                    className={`font-bold ${
+                      hubTelemetry.cascadingJamActive
+                        ? "text-rose-500"
+                        : hubTelemetry.activeSyncHold
+                          ? "text-emerald-500"
+                          : "text-violet-500"
+                    }`}
+                  >
+                    {hubTelemetry.cascadingJamActive
+                      ? "CASCADE JAM"
+                      : hubTelemetry.activeSyncHold
+                        ? "SYNC HOLD"
+                        : "4 BUSES LIVE"}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* High-Impact Disruption Injector */}
           <div
             className={`rounded-2xl border p-4 ${
@@ -631,7 +899,7 @@ export default function KotoDurDashboard() {
             <button
               type="button"
               onClick={handleInjectTrafficJam}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#F59E0B] px-4 py-2.5 text-xs font-extrabold tracking-wide text-slate-950 shadow-lg shadow-amber-500/20 transition hover:bg-amber-400 active:scale-[0.99]"
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#F59E0B] px-4 py-2.5 text-xs font-extrabold tracking-wide text-slate-950 shadow-lg shadow-amber-500/20 transition hover:bg-amber-400 active:scale-[0.99]"
             >
               <Zap className="h-4 w-4 fill-slate-950" />
               Inject Traffic Jam (8s Stall)
@@ -644,14 +912,14 @@ export default function KotoDurDashboard() {
           </div>
         </aside>
 
-        {/* CENTER SIMULATION STAGE */}
-        <section className="flex flex-col gap-3 lg:col-span-6">
+        {/* CENTER SIMULATION STAGE (Mobile: 1st/Top | Tablet: Top Full-Width | Desktop: Center 6 cols) */}
+        <section className="order-1 flex flex-col gap-3 md:col-span-2 lg:order-2 lg:col-span-6">
           <div
             className={`flex flex-1 flex-col overflow-hidden rounded-2xl border shadow-sm ${cardSurface}`}
           >
             {/* Top Canvas Telemetry Strip */}
             <div
-              className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[11px] ${
+              className={`flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px] sm:px-4 ${
                 isDark
                   ? "border-slate-800/90 bg-[#0F172A]/80"
                   : "border-slate-200 bg-slate-50"
@@ -697,8 +965,8 @@ export default function KotoDurDashboard() {
               </div>
             </div>
 
-            {/* 60fps HTML5 Canvas (tall vertical container for N-S Dhaka stadium loop) */}
-            <div className="min-h-[560px] flex-1 lg:min-h-[680px]">
+            {/* 60fps HTML5 Canvas (responsive height for Mobile, Tablet, and Desktop) */}
+            <div className="h-[460px] w-full flex-1 sm:h-[540px] lg:h-auto lg:min-h-[640px]">
               <SimulationCanvas
                 engineRef={
                   engineRef as React.MutableRefObject<BusSimulationEngine>
@@ -707,8 +975,12 @@ export default function KotoDurDashboard() {
                 theme={theme}
                 selectedBusId={selectedBusId}
                 showHeadwayLinks={showHeadwayLinks}
+                liveGpsUnits={liveGpsUnits}
+                replayFrame={
+                  replayIndex !== null ? replayBuffer[replayIndex] ?? null : null
+                }
                 onSelectBus={handleCanvasSelectBus}
-                onSnapshot={setSnapshot}
+                onSnapshot={handleSnapshot}
               />
             </div>
 
@@ -734,6 +1006,10 @@ export default function KotoDurDashboard() {
                   Holding
                 </span>
                 <span className="flex items-center gap-1.5">
+                  <span className="h-2.5 w-2.5 rounded-full bg-[#06B6D4] ring-2 ring-cyan-500/30" />
+                  Leapfrogging
+                </span>
+                <span className="flex items-center gap-1.5">
                   <span className="h-2 w-3.5 rounded-sm bg-red-500/80" />
                   Bottleneck
                 </span>
@@ -754,8 +1030,67 @@ export default function KotoDurDashboard() {
           </div>
         </section>
 
-        {/* RIGHT TELEMETRY, ANALYTICS & DRIVER HUD PANEL */}
-        <aside className="flex flex-col gap-4 lg:col-span-3">
+        {/* RIGHT TELEMETRY, ANALYTICS & DRIVER HUD PANEL (Mobile: 3rd | Tablet: Bottom-Right | Desktop: Right 3 cols) */}
+        <aside className="order-3 flex flex-col gap-4 md:col-span-1 lg:order-3 lg:col-span-3">
+          {/* Live Q-Learning RL Agent Telemetry Card (visible when RL mode is active) */}
+          {controlMode === "rl" && (
+            <div
+              className={`rounded-xl border p-3 ${
+                isDark
+                  ? "border-violet-500/40 bg-violet-500/10"
+                  : "border-violet-300 bg-violet-50"
+              }`}
+            >
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-violet-500">
+                  <Brain className="h-3.5 w-3.5" />
+                  Q-Learning RL Telemetry
+                </span>
+                <span className="rounded bg-violet-600 px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-white">
+                  {rlTelemetry.lastAction}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 font-mono text-[10.5px]">
+                <div>
+                  <div className="text-[9px] text-slate-400">Epsilon (ε)</div>
+                  <div className="font-bold text-violet-500">
+                    {rlTelemetry.epsilon.toFixed(3)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9px] text-slate-400">Avg Reward</div>
+                  <div
+                    className={`font-bold ${
+                      rlTelemetry.avgReward >= 0
+                        ? "text-emerald-500"
+                        : "text-rose-500"
+                    }`}
+                  >
+                    {rlTelemetry.avgReward >= 0 ? "+" : ""}
+                    {rlTelemetry.avgReward.toFixed(2)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9px] text-slate-400">States / Upd</div>
+                  <div className="font-bold">
+                    {rlTelemetry.exploredStates}/{rlTelemetry.totalStates} (
+                    {rlTelemetry.totalUpdates})
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 1,000-Cycle Monte Carlo Benchmark Runner Button */}
+          <button
+            type="button"
+            onClick={handleRunBenchmark}
+            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#06B6D4]/50 bg-[#06B6D4]/12 px-4 py-2.5 text-xs font-extrabold tracking-wide text-[#0891b2] transition hover:bg-[#06B6D4]/20 dark:text-[#06B6D4]"
+          >
+            <BarChart3 className="h-4 w-4" />
+            Run 1,000-Cycle Benchmark
+          </button>
+
           {/* Live "AI Impact Summary" Badge */}
           <div
             className={`rounded-xl border px-3.5 py-2.5 ${
@@ -898,7 +1233,7 @@ export default function KotoDurDashboard() {
                 role="tab"
                 aria-selected={chartTab === "variance"}
                 onClick={() => setChartTab("variance")}
-                className={`rounded-md py-1.5 text-[11px] font-bold transition ${
+                className={`min-h-[40px] rounded-md py-1.5 text-[11px] font-bold transition md:min-h-[32px] ${
                   chartTab === "variance"
                     ? "bg-[#06B6D4] text-slate-950 shadow-sm"
                     : isDark
@@ -913,7 +1248,7 @@ export default function KotoDurDashboard() {
                 role="tab"
                 aria-selected={chartTab === "timespace"}
                 onClick={() => setChartTab("timespace")}
-                className={`rounded-md py-1.5 text-[11px] font-bold transition ${
+                className={`min-h-[40px] rounded-md py-1.5 text-[11px] font-bold transition md:min-h-[32px] ${
                   chartTab === "timespace"
                     ? "bg-[#06B6D4] text-slate-950 shadow-sm"
                     : isDark
@@ -955,10 +1290,38 @@ export default function KotoDurDashboard() {
         </aside>
       </main>
 
+      {/* Collapsible System Telemetry, Audit Event Stream & 60s Time-Travel Replay Drawer */}
+      <ObservabilityDrawer
+        events={snapshot.events}
+        replayBuffer={replayBuffer}
+        replayIndex={replayIndex}
+        onScrubReplay={setReplayIndex}
+        theme={theme}
+      />
+
       {/* Algorithm & Math Explanation Modal */}
       <AlgorithmModal
         isOpen={isAlgoModalOpen}
         onClose={() => setIsAlgoModalOpen(false)}
+        theme={theme}
+      />
+
+      {/* Live Mobile GPS Driver Link Modal */}
+      <LiveGpsModal
+        isOpen={isLiveGpsModalOpen}
+        onClose={() => setIsLiveGpsModalOpen(false)}
+        liveUnits={liveGpsUnits}
+        theme={theme}
+      />
+
+      {/* 1,000-Cycle Headless Monte Carlo Benchmark Modal */}
+      <BenchmarkModal
+        isOpen={isBenchmarkOpen}
+        onClose={() => setIsBenchmarkOpen(false)}
+        isRunning={isBenchmarkRunning}
+        progress={benchmarkProgress}
+        report={benchmarkReport}
+        onRerun={handleRunBenchmark}
         theme={theme}
       />
     </div>
