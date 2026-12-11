@@ -1,13 +1,12 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { Maximize2, Minus, Plus } from "lucide-react";
 import type { LiveGpsUnit } from "@/app/api/telemetry/route";
 
-const DEFAULT_ZOOM = 0.86;
-const MIN_ZOOM = 0.55;
-const MAX_ZOOM = 2.0;
-const ZOOM_STEP = 0.1;
+export const DEFAULT_ZOOM = 1.0;
+export const MIN_ZOOM = 0.55;
+export const MAX_ZOOM = 2.0;
+export const ZOOM_STEP = 0.1;
 import {
   Bus,
   BusSimulationEngine,
@@ -29,6 +28,10 @@ export interface SimulationCanvasProps {
   showHeadwayLinks?: boolean;
   liveGpsUnits?: LiveGpsUnit[];
   replayFrame?: ReplayFrame | null;
+  zoom?: number;
+  panOffset?: { x: number; y: number };
+  onZoomChange?: (zoom: number) => void;
+  onPanChange?: (pan: { x: number; y: number }) => void;
   onSelectBus?: (busId: string | null) => void;
   onSnapshot: (snapshot: SimulationSnapshot) => void;
 }
@@ -140,13 +143,13 @@ function drawRoundedRect(
 
 function traceTrackPath(ctx: CanvasRenderingContext2D, geo: TrackGeometry) {
   const halfS = geo.straightLength / 2;
-  const { centerX: cx, centerY: cy, radius: r } = geo;
+  const { centerX: cx, centerY: cy, rx, ry } = geo;
   ctx.beginPath();
-  // Vertical capsule/stadium: top semicircle -> right straightaway -> bottom semicircle -> left straightaway
-  ctx.arc(cx, cy - halfS, r, Math.PI, 0, false);
-  ctx.lineTo(cx + r, cy + halfS);
-  ctx.arc(cx, cy + halfS, r, 0, Math.PI, false);
-  ctx.lineTo(cx - r, cy - halfS);
+  // Spacious vertical stadium oval with elliptical top & bottom caps
+  ctx.ellipse(cx, cy - halfS, rx, ry, 0, Math.PI, 0, false);
+  ctx.lineTo(cx + rx, cy + halfS);
+  ctx.ellipse(cx, cy + halfS, rx, ry, 0, 0, Math.PI, false);
+  ctx.lineTo(cx - rx, cy - halfS);
   ctx.closePath();
 }
 
@@ -174,6 +177,10 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
   showHeadwayLinks = true,
   liveGpsUnits = [],
   replayFrame = null,
+  zoom: controlledZoom,
+  panOffset: controlledPanOffset,
+  onZoomChange,
+  onPanChange,
   onSelectBus,
   onSnapshot,
 }) => {
@@ -188,12 +195,24 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
   const replayFrameRef = useRef<ReplayFrame | null>(replayFrame);
   const onSnapshotRef = useRef(onSnapshot);
 
-  // Interactive Zoom & Pan state + refs for zero-lag 60fps Canvas reads
-  const [zoom, setZoom] = useState<number>(DEFAULT_ZOOM);
-  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  // Interactive Zoom & Pan state (supports controlled props from parent top bar) + refs for 60fps Canvas reads
+  const [internalZoom, setInternalZoom] = useState<number>(DEFAULT_ZOOM);
+  const [internalPan, setInternalPan] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
   const [isDragging, setIsDragging] = useState(false);
-  const zoomRef = useRef<number>(DEFAULT_ZOOM);
-  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  const zoom = controlledZoom ?? internalZoom;
+  const panOffset = controlledPanOffset ?? internalPan;
+
+  const zoomRef = useRef<number>(zoom);
+  const panRef = useRef<{ x: number; y: number }>(panOffset);
+  const onZoomChangeRef = useRef(onZoomChange);
+  const onPanChangeRef = useRef(onPanChange);
+  onZoomChangeRef.current = onZoomChange;
+  onPanChangeRef.current = onPanChange;
+
   const dragStateRef = useRef<{
     active: boolean;
     pointerId: number | null;
@@ -218,24 +237,17 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
   const clampZoom = (z: number) =>
     Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(z.toFixed(2))));
 
-  const handleZoomIn = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const next = clampZoom(zoomRef.current + ZOOM_STEP);
-    zoomRef.current = next;
-    setZoom(next);
+  const updateZoom = (nextZ: number) => {
+    const clamped = clampZoom(nextZ);
+    zoomRef.current = clamped;
+    if (onZoomChangeRef.current) onZoomChangeRef.current(clamped);
+    else setInternalZoom(clamped);
   };
-  const handleZoomOut = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const next = clampZoom(zoomRef.current - ZOOM_STEP);
-    zoomRef.current = next;
-    setZoom(next);
-  };
-  const handleResetView = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    zoomRef.current = DEFAULT_ZOOM;
-    panRef.current = { x: 0, y: 0 };
-    setZoom(DEFAULT_ZOOM);
-    setPanOffset({ x: 0, y: 0 });
+
+  const updatePan = (nextPan: { x: number; y: number }) => {
+    panRef.current = nextPan;
+    if (onPanChangeRef.current) onPanChangeRef.current(nextPan);
+    else setInternalPan(nextPan);
   };
 
   isPausedRef.current = isPaused;
@@ -254,7 +266,7 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
       if (!e.ctrlKey && !e.altKey) return;
       e.preventDefault();
       const delta = e.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP;
-      setZoom((z) => clampZoom(z + delta));
+      updateZoom(zoomRef.current + delta);
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
@@ -370,7 +382,7 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
       const limitY = height * 0.6;
       const nextX = Math.max(-limitX, Math.min(limitX, drag.originX + dx));
       const nextY = Math.max(-limitY, Math.min(limitY, drag.originY + dy));
-      setPanOffset({ x: nextX, y: nextY });
+      updatePan({ x: nextX, y: nextY });
     }
   };
 
@@ -424,8 +436,6 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
     }
   };
 
-  const isDark = theme === "dark";
-
   return (
     <div
       ref={containerRef}
@@ -442,75 +452,6 @@ export const SimulationCanvas: React.FC<SimulationCanvasProps> = ({
         }`}
         aria-label="KotoDur 2D Bus Bunching and Dynamic Headway Control Simulation Canvas"
       />
-
-      {/* Visible Floating Bottom-Right Zoom & Fit Control Pill (z-20) */}
-      <div
-        onPointerDown={(e) => e.stopPropagation()}
-        onPointerUp={(e) => e.stopPropagation()}
-        onClick={(e) => e.stopPropagation()}
-        className={`absolute bottom-3 right-3 z-20 flex items-center gap-0.5 rounded-xl border p-1 backdrop-blur-md transition ${
-          isDark
-            ? "border-slate-700 bg-[#0b1220]/95 text-slate-100 shadow-lg shadow-black/50"
-            : "border-slate-300 bg-white/95 text-slate-800 shadow-md shadow-slate-400/40"
-        }`}
-        role="group"
-        aria-label="Map zoom and pan controls"
-      >
-        <button
-          type="button"
-          onClick={handleZoomOut}
-          disabled={zoom <= MIN_ZOOM}
-          title="Zoom Out (Ctrl + Scroll)"
-          aria-label="Zoom out"
-          className={`inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg transition disabled:opacity-35 ${
-            isDark
-              ? "hover:bg-slate-800 text-slate-200"
-              : "hover:bg-slate-100 text-slate-700"
-          }`}
-        >
-          <Minus className="h-3.5 w-3.5" />
-        </button>
-
-        <span className="min-w-[44px] px-1 text-center font-mono text-[11px] font-bold tabular-nums">
-          {Math.round(zoom * 100)}%
-        </span>
-
-        <button
-          type="button"
-          onClick={handleZoomIn}
-          disabled={zoom >= MAX_ZOOM}
-          title="Zoom In (Ctrl + Scroll)"
-          aria-label="Zoom in"
-          className={`inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg transition disabled:opacity-35 ${
-            isDark
-              ? "hover:bg-slate-800 text-slate-200"
-              : "hover:bg-slate-100 text-slate-700"
-          }`}
-        >
-          <Plus className="h-3.5 w-3.5" />
-        </button>
-
-        <div
-          className={`mx-0.5 h-5 w-px ${
-            isDark ? "bg-slate-700" : "bg-slate-200"
-          }`}
-        />
-
-        <button
-          type="button"
-          onClick={handleResetView}
-          title="Reset Zoom & Center Map"
-          aria-label="Fit and reset map view"
-          className={`inline-flex min-h-[36px] items-center gap-1 rounded-lg px-2 text-[11px] font-bold transition ${
-            isDark
-              ? "text-[#06B6D4] hover:bg-slate-800"
-              : "text-cyan-700 hover:bg-slate-100"
-          }`}
-        >
-          <Maximize2 className="h-3.5 w-3.5" />
-          <span>Fit</span>
-        </button>
-      </div>
     </div>
   );
 };
@@ -714,9 +655,10 @@ function drawBottleneckZone(
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // Bottleneck callout badge centered cleanly inside the lower inner loop (never touching track lines or center HUD)
+  // Bottleneck callout badge centered cleanly inside the lower inner loop (never touching track lines, center HUD, or crossing hub)
   const badgeX = geo.centerX;
-  const badgeY = geo.centerY + Math.min(geo.straightLength / 2 + 12, isCompact ? 58 : 76);
+  const badgeY =
+    geo.centerY + Math.min(geo.straightLength * 0.28, isCompact ? 48 : 64);
 
   const dropPct = Math.round((1 - engine.bottleneck.speedFactor) * 100);
   const label = isCompact
@@ -753,11 +695,11 @@ function drawCrossCorridorAndHub(
   theme: "dark" | "light",
   isCompact: boolean
 ) {
-  const farmgatePt = getTrackPoint(415, geo);
+  const farmgatePt = getTrackPoint(380, geo);
   const hubX = farmgatePt.x;
   const hubY = farmgatePt.y;
-  const xStart = isCompact ? 12 : 20; // Sadarghat terminal (left)
-  const xEnd = width - (isCompact ? 12 : 20); // Uttara terminal (right)
+  const xStart = isCompact ? 8 : 10; // Sadarghat terminal (left)
+  const xEnd = width - (isCompact ? 8 : 10); // Uttara terminal (right)
   const isDark = theme === "dark";
   const hub = engine.getHubTelemetry();
 
@@ -924,7 +866,7 @@ function drawCenterStatus(
   isCompact: boolean
 ) {
   const { centerX: cx } = geo;
-  const cy = geo.centerY - (isCompact ? 10 : 14);
+  const cy = geo.centerY - (isCompact ? 18 : 26);
   const metrics = engine.getMetrics();
   const isAi = engine.config.isAiControlEnabled;
 
@@ -935,9 +877,9 @@ function drawCenterStatus(
   // Brand Title
   ctx.fillStyle = palette.centerTitle;
   ctx.font = isCompact
-    ? "800 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif"
-    : "800 17px ui-sans-serif, system-ui, -apple-system, sans-serif";
-  ctx.fillText("KotoDur কতদূর", cx, cy - (isCompact ? 20 : 26));
+    ? "800 11.5px ui-sans-serif, system-ui, -apple-system, sans-serif"
+    : "800 15px ui-sans-serif, system-ui, -apple-system, sans-serif";
+  ctx.fillText("KotoDur কতদূর", cx, cy - (isCompact ? 18 : 24));
 
   // Mode Pill (3-way: Uncontrolled / Heuristic / Q-Learning RL)
   const mode = engine.config.controlMode;
@@ -945,7 +887,7 @@ function drawCenterStatus(
     mode === "rl"
       ? isCompact
         ? "Q-LEARNING RL"
-        : "Q-LEARNING RL AGENT"
+        : "Q-LEARNING RL"
       : mode === "heuristic"
         ? isCompact
           ? "HEURISTIC AI"
@@ -954,10 +896,10 @@ function drawCenterStatus(
           ? "UNCONTROLLED"
           : "UNCONTROLLED MODE";
   ctx.font = isCompact
-    ? "700 8px ui-sans-serif, system-ui, -apple-system, sans-serif"
-    : "700 9.5px ui-sans-serif, system-ui, -apple-system, sans-serif";
-  const mw = ctx.measureText(modeText).width + (isCompact ? 12 : 18);
-  const mh = isCompact ? 16 : 20;
+    ? "700 7.5px ui-sans-serif, system-ui, -apple-system, sans-serif"
+    : "700 9px ui-sans-serif, system-ui, -apple-system, sans-serif";
+  const mw = ctx.measureText(modeText).width + (isCompact ? 10 : 16);
+  const mh = isCompact ? 15 : 19;
   drawRoundedRect(ctx, cx - mw / 2, cy - mh / 2, mw, mh, mh / 2);
   ctx.fillStyle =
     mode === "rl"
@@ -982,17 +924,17 @@ function drawCenterStatus(
   // Compact two-line live summary
   ctx.fillStyle = palette.centerSub;
   ctx.font = isCompact
-    ? "600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace"
-    : "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ? "600 8px ui-monospace, SFMono-Regular, Menlo, monospace"
+    : "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.fillText(
     `H*:${metrics.idealHeadway.toFixed(1)}s • CV:${metrics.headwayCv.toFixed(0)}%`,
     cx,
-    cy + (isCompact ? 18 : 25)
+    cy + (isCompact ? 16 : 22)
   );
   ctx.fillText(
     `Waiting: ${metrics.totalWaiting} pax`,
     cx,
-    cy + (isCompact ? 30 : 41)
+    cy + (isCompact ? 27 : 36)
   );
 
   ctx.restore();
@@ -1117,7 +1059,7 @@ function drawAllHeadwayLinks(
   if (buses.length < 2) return;
   const ordered = [...buses].sort((a, b) => a.position - b.position);
   const ideal = engine.getIdealHeadwaySeconds();
-  const innerOffset = isCompact ? 20 : 28; // cleanly inside the widened 2-lane inner curb
+  const innerOffset = isCompact ? 19 : 25; // hugs the inner curb so headway pills stay clear of center badges
 
   for (let i = 0; i < ordered.length; i++) {
     const bus = ordered[i];
@@ -1174,8 +1116,8 @@ function drawAllHeadwayLinks(
     if (span >= 42) {
       const midPos = (start + end) / 2;
       const midPt = getTrackPoint(midPos, geo);
-      const mx = midPt.x - midPt.normalX * (innerOffset + 4);
-      const my = midPt.y - midPt.normalY * (innerOffset + 4);
+      const mx = midPt.x - midPt.normalX * innerOffset;
+      const my = midPt.y - midPt.normalY * innerOffset;
 
       const label = `${bus.headwayFront.toFixed(1)}s`;
       ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -1378,7 +1320,7 @@ function drawBus(
   }
   ctx.restore();
 
-  // 3. Bus Short Label Tag on the INNER side of the track loop (facing inward, zero overlap with outer stop labels)
+  // 3. Bus Short Label Tag on the INNER side, spaced inward past the headway link line so it stays clear of center text & pills
   ctx.font = isCompact
     ? "700 7.5px ui-monospace, SFMono-Regular, Menlo, monospace"
     : "700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -1390,11 +1332,13 @@ function drawBus(
   let tagOffsetY: number;
   if (Math.abs(pt.normalX) > 0.35) {
     const inwardDir = pt.normalX > 0 ? -1 : 1;
-    tagOffsetX = inwardDir * ((isCompact ? 16 : 21) + idW / 2);
-    tagOffsetY = -pt.normalY * 10;
+    // Place bus badge neatly inside the inner curb, clear of center HUD
+    const baseClear = (isCompact ? 20 : 28) - inwardDir * laneShift;
+    tagOffsetX = inwardDir * (Math.max(isCompact ? 15 : 22, baseClear) + idW / 2);
+    tagOffsetY = -pt.normalY * 12;
   } else {
     tagOffsetX = 0;
-    tagOffsetY = -pt.normalY * (isCompact ? 20 : 26);
+    tagOffsetY = -pt.normalY * (isCompact ? 22 : 28);
   }
 
   drawRoundedRect(

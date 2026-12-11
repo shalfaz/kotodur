@@ -12,9 +12,12 @@ import {
   Cpu,
   Gauge,
   GitMerge,
+  Maximize2,
+  Minus,
   Moon,
   Pause,
   Play,
+  Plus,
   RotateCcw,
   Sliders,
   Smartphone,
@@ -25,7 +28,13 @@ import {
   Zap,
 } from "lucide-react";
 import type { LiveGpsUnit } from "@/app/api/telemetry/route";
-import { SimulationCanvas } from "@/components/SimulationCanvas";
+import {
+  DEFAULT_ZOOM,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  SimulationCanvas,
+  ZOOM_STEP,
+} from "@/components/SimulationCanvas";
 import { HeadwayVarianceChart } from "@/components/HeadwayVarianceChart";
 import { TimeSpaceDiagram } from "@/components/TimeSpaceDiagram";
 import { DriverHudWidget } from "@/components/DriverHudWidget";
@@ -62,84 +71,6 @@ function getDemandLabel(demand: number): string {
   return "Rush Hour";
 }
 
-function KotoDurInlineLogo({ isDark }: { isDark: boolean }) {
-  return (
-    <svg
-      viewBox="0 0 182 38"
-      className="h-9 w-auto shrink-0"
-      fill="none"
-      role="img"
-      aria-label="KotoDur Logo"
-    >
-      {/* Stylized Road-K Emblem */}
-      <rect
-        x="1"
-        y="2"
-        width="34"
-        height="34"
-        rx="9"
-        fill={isDark ? "#0b1220" : "#0F172A"}
-        stroke="#06B6D4"
-        strokeOpacity="0.6"
-        strokeWidth="1.4"
-      />
-      {/* Vertical road stem of K */}
-      <path
-        d="M11 9.5V28.5"
-        stroke="#F8FAFC"
-        strokeWidth="4.2"
-        strokeLinecap="round"
-      />
-      <path
-        d="M11 11.5V26.5"
-        stroke="#06B6D4"
-        strokeWidth="1.1"
-        strokeDasharray="2.5 2.5"
-      />
-      {/* Upper & lower highway branches of K */}
-      <path
-        d="M13 19L24.5 9.8"
-        stroke="#06B6D4"
-        strokeWidth="3.6"
-        strokeLinecap="round"
-      />
-      <path
-        d="M14.5 18.2L25 28.2"
-        stroke="#F59E0B"
-        strokeWidth="3.6"
-        strokeLinecap="round"
-      />
-      {/* Live transit node dot */}
-      <circle cx="25" cy="9.8" r="2.2" fill="#10B981" />
-
-      {/* "Koto" + cyan "Dur" wordmark */}
-      <text
-        x="44"
-        y="25.5"
-        fontFamily="ui-sans-serif, system-ui, -apple-system, sans-serif"
-        fontSize="21"
-        fontWeight="800"
-        letterSpacing="-0.5"
-      >
-        <tspan fill={isDark ? "#F8FAFC" : "#0F172A"}>Koto</tspan>
-        <tspan fill="#06B6D4">Dur</tspan>
-      </text>
-
-      {/* Subtle Bengali badge */}
-      <text
-        x="133"
-        y="24.5"
-        fontFamily="ui-sans-serif, system-ui, -apple-system, sans-serif"
-        fontSize="11.5"
-        fontWeight="700"
-        fill={isDark ? "#94A3B8" : "#64748B"}
-      >
-        কতদূর
-      </text>
-    </svg>
-  );
-}
-
 export default function KotoDurDashboard() {
   const engineRef = useRef<BusSimulationEngine | null>(null);
   if (!engineRef.current) {
@@ -163,32 +94,20 @@ export default function KotoDurDashboard() {
   const [replayBuffer, setReplayBuffer] = useState<ReplayFrame[]>([]);
   const [replayIndex, setReplayIndex] = useState<number | null>(null);
   const lastReplayCaptureRef = useRef<number>(-1);
+  const [canvasZoom, setCanvasZoom] = useState<number>(DEFAULT_ZOOM);
+  const [canvasPan, setCanvasPan] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
   const [isBenchmarkOpen, setIsBenchmarkOpen] = useState(false);
   const [isBenchmarkRunning, setIsBenchmarkRunning] = useState(false);
   const [benchmarkProgress, setBenchmarkProgress] = useState(0);
   const [benchmarkReport, setBenchmarkReport] =
     useState<BenchmarkReport | null>(null);
-  const [hasCustomLogo, setHasCustomLogo] = useState(false);
   const [lastJamNotice, setLastJamNotice] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<SimulationSnapshot>(() =>
     engineRef.current!.getSnapshot()
   );
-
-  // Silently check if /logo.png exists without ever flashing a broken image icon
-  useEffect(() => {
-    let active = true;
-    const probe = new window.Image();
-    probe.onload = () => {
-      if (active && probe.naturalWidth > 0) setHasCustomLogo(true);
-    };
-    probe.onerror = () => {
-      if (active) setHasCustomLogo(false);
-    };
-    probe.src = "/logo.png";
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const updateEngineConfig = useCallback(
     (partial: Partial<SimulationConfig>, clearPreset = false) => {
@@ -356,6 +275,16 @@ export default function KotoDurDashboard() {
     setIsBenchmarkRunning(false);
   }, [config]);
 
+  const clampCanvasZoom = (z: number) =>
+    Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(z.toFixed(2))));
+
+  const handleZoomOut = () => setCanvasZoom((z) => clampCanvasZoom(z - ZOOM_STEP));
+  const handleZoomIn = () => setCanvasZoom((z) => clampCanvasZoom(z + ZOOM_STEP));
+  const handleResetZoom = () => {
+    setCanvasZoom(DEFAULT_ZOOM);
+    setCanvasPan({ x: 0, y: 0 });
+  };
+
   const isDark = theme === "dark";
   const {
     metrics,
@@ -391,36 +320,24 @@ export default function KotoDurDashboard() {
             : "border-slate-200 bg-white/95"
         }`}
       >
-        <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 sm:px-6">
-          {/* Brand Identity (Top-Left on Mobile & Desktop) */}
-          <div className="order-1 flex min-w-0 flex-col">
-            {hasCustomLogo ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src="/logo.png"
-                alt="KotoDur"
-                onError={() => setHasCustomLogo(false)}
-                className="h-8 w-auto max-w-[150px] object-contain sm:h-9 sm:max-w-[168px]"
-              />
-            ) : (
-              <KotoDurInlineLogo isDark={isDark} />
-            )}
-            <p
-              className={`hidden truncate pl-0.5 text-[11px] sm:block ${
-                isDark ? "text-slate-400" : "text-slate-500"
-              }`}
-            >
-              Dynamic Bus Headway &amp; Bunching Control Simulator
-            </p>
+        <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-6 md:flex-nowrap">
+          {/* Minimal Top-Left Brand Logo Only */}
+          <div className="order-1 flex shrink-0 items-center">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/logo/kotodur_logo.png"
+              alt="KotoDur"
+              className="h-9 w-auto object-contain"
+            />
           </div>
 
           {/* Utility Buttons: Top-Right on Mobile, Right on Desktop */}
-          <div className="order-2 flex items-center gap-1.5 sm:gap-2 md:order-3">
+          <div className="order-2 flex shrink-0 items-center gap-1.5 sm:gap-2 md:order-3">
             <button
               type="button"
               onClick={() => setIsLiveGpsModalOpen(true)}
               aria-label="Open Live GPS Driver Link"
-              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
+              className={`inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
                 liveGpsUnits.length > 0
                   ? "border-violet-500/60 bg-violet-600/15 text-violet-600 dark:text-violet-300"
                   : isDark
@@ -429,7 +346,7 @@ export default function KotoDurDashboard() {
               }`}
             >
               <Smartphone className="h-4 w-4 shrink-0 text-violet-500" />
-              <span className="hidden xl:inline">Live GPS Link</span>
+              <span className="hidden lg:inline">Live GPS Link</span>
               {liveGpsUnits.length > 0 && (
                 <span className="rounded-full bg-violet-600 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
                   {liveGpsUnits.length}
@@ -441,7 +358,7 @@ export default function KotoDurDashboard() {
               type="button"
               onClick={() => setIsAlgoModalOpen(true)}
               aria-label="Open Algorithm and Math guide"
-              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
+              className={`inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition sm:px-3 ${
                 isDark
                   ? "border-slate-700 bg-slate-900 text-slate-200 hover:border-[#06B6D4]/60 hover:text-[#06B6D4]"
                   : "border-slate-200 bg-white text-slate-700 hover:border-cyan-400 hover:text-cyan-700"
@@ -456,7 +373,7 @@ export default function KotoDurDashboard() {
               onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
               aria-label="Toggle Light or Dark mode"
               title="Toggle Light / Dark theme"
-              className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border transition ${
+              className={`inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg border transition ${
                 isDark
                   ? "border-slate-700 bg-slate-900 text-[#F59E0B] hover:bg-slate-800"
                   : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
@@ -470,9 +387,9 @@ export default function KotoDurDashboard() {
             </button>
           </div>
 
-          {/* 3-Way Segmented Control: Uncontrolled vs Heuristic vs Q-Learning RL */}
+          {/* 3-Way Segmented Control: Uncontrolled vs Heuristic Control vs Q-Learning RL */}
           <div
-            className={`order-3 grid w-full grid-cols-3 gap-1 rounded-xl border p-1 shadow-sm md:order-2 md:flex md:w-auto md:items-center ${
+            className={`order-3 grid w-full grid-cols-3 gap-1 rounded-xl border p-1 shadow-sm md:order-2 md:flex md:w-auto md:shrink-0 md:items-center ${
               isDark
                 ? "border-slate-800 bg-[#0b1220]"
                 : "border-slate-200 bg-slate-100"
@@ -485,7 +402,7 @@ export default function KotoDurDashboard() {
               role="radio"
               aria-checked={controlMode === "uncontrolled"}
               onClick={() => handleSetControlMode("uncontrolled")}
-              className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[10.5px] font-bold transition md:min-h-[34px] md:px-3 md:text-xs ${
+              className={`flex min-h-[38px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-[10.5px] font-bold transition md:min-h-[32px] md:px-3 md:text-xs ${
                 controlMode === "uncontrolled"
                   ? "bg-[#F59E0B] text-slate-950 shadow-sm shadow-amber-500/20"
                   : isDark
@@ -496,7 +413,7 @@ export default function KotoDurDashboard() {
               <AlertOctagon className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
                 <span className="sm:hidden">Chaos</span>
-                <span className="hidden sm:inline">Uncontrolled (Chaos)</span>
+                <span className="hidden sm:inline">Uncontrolled</span>
               </span>
             </button>
 
@@ -505,7 +422,7 @@ export default function KotoDurDashboard() {
               role="radio"
               aria-checked={controlMode === "heuristic"}
               onClick={() => handleSetControlMode("heuristic")}
-              className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[10.5px] font-bold transition md:min-h-[34px] md:px-3 md:text-xs ${
+              className={`flex min-h-[38px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-[10.5px] font-bold transition md:min-h-[32px] md:px-3 md:text-xs ${
                 controlMode === "heuristic"
                   ? "bg-[#06B6D4] text-slate-950 shadow-sm shadow-cyan-500/25"
                   : isDark
@@ -516,9 +433,7 @@ export default function KotoDurDashboard() {
               <Cpu className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
                 <span className="sm:hidden">Heuristic</span>
-                <span className="hidden sm:inline">
-                  Heuristic Control (Formula)
-                </span>
+                <span className="hidden sm:inline">Heuristic Control</span>
               </span>
             </button>
 
@@ -527,7 +442,7 @@ export default function KotoDurDashboard() {
               role="radio"
               aria-checked={controlMode === "rl"}
               onClick={() => handleSetControlMode("rl")}
-              className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[10.5px] font-bold transition md:min-h-[34px] md:px-3 md:text-xs ${
+              className={`flex min-h-[38px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-[10.5px] font-bold transition md:min-h-[32px] md:px-3 md:text-xs ${
                 controlMode === "rl"
                   ? "bg-violet-600 text-white shadow-sm shadow-violet-500/30"
                   : isDark
@@ -538,9 +453,7 @@ export default function KotoDurDashboard() {
               <Brain className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
                 <span className="sm:hidden">Q-RL</span>
-                <span className="hidden sm:inline">
-                  Q-Learning RL (Adaptive)
-                </span>
+                <span className="hidden sm:inline">Q-Learning RL</span>
               </span>
             </button>
           </div>
@@ -917,9 +830,9 @@ export default function KotoDurDashboard() {
           <div
             className={`flex flex-col overflow-hidden rounded-2xl border shadow-sm lg:h-[calc(100vh-6rem)] ${cardSurface}`}
           >
-            {/* Top Canvas Telemetry Strip */}
+            {/* Top Canvas Telemetry Strip with Inline Centered Zoom Controls (- 100% + Reset) */}
             <div
-              className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px] sm:px-4 ${
+              className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] sm:px-4 ${
                 isDark
                   ? "border-slate-800/90 bg-[#0F172A]/80"
                   : "border-slate-200 bg-slate-50"
@@ -943,6 +856,59 @@ export default function KotoDurDashboard() {
                   MIRPUR-10 ⇄ MOTIJHEEL LOOP
                 </span>
               </div>
+
+              {/* Compact Inline Zoom Control Pill */}
+              <div
+                className={`flex items-center gap-0.5 rounded-lg border px-1 py-0.5 ${
+                  isDark
+                    ? "border-slate-700/90 bg-[#0b1220] text-slate-200"
+                    : "border-slate-200 bg-white text-slate-700 shadow-xs"
+                }`}
+                role="group"
+                aria-label="Map zoom controls"
+              >
+                <button
+                  type="button"
+                  onClick={handleZoomOut}
+                  disabled={canvasZoom <= MIN_ZOOM}
+                  title="Zoom Out"
+                  aria-label="Zoom out"
+                  className={`inline-flex h-6 w-6 items-center justify-center rounded transition disabled:opacity-35 ${
+                    isDark ? "hover:bg-slate-800" : "hover:bg-slate-100"
+                  }`}
+                >
+                  <Minus className="h-3 w-3" />
+                </button>
+                <span className="min-w-[38px] text-center font-mono text-[10.5px] font-bold tabular-nums">
+                  {Math.round(canvasZoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={handleZoomIn}
+                  disabled={canvasZoom >= MAX_ZOOM}
+                  title="Zoom In"
+                  aria-label="Zoom in"
+                  className={`inline-flex h-6 w-6 items-center justify-center rounded transition disabled:opacity-35 ${
+                    isDark ? "hover:bg-slate-800" : "hover:bg-slate-100"
+                  }`}
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetZoom}
+                  title="Reset Zoom to 100% & Center"
+                  aria-label="Reset zoom"
+                  className={`ml-0.5 inline-flex h-6 w-6 items-center justify-center rounded transition ${
+                    isDark
+                      ? "text-[#06B6D4] hover:bg-slate-800"
+                      : "text-cyan-700 hover:bg-slate-100"
+                  }`}
+                >
+                  <Maximize2 className="h-3 w-3" />
+                </button>
+              </div>
+
               <div className="flex items-center gap-3 font-mono text-[11px] text-slate-400">
                 <span>
                   Waiting:{" "}
@@ -965,7 +931,7 @@ export default function KotoDurDashboard() {
               </div>
             </div>
 
-            {/* 60fps HTML5 Canvas (flex-1 min-h-0 ensures floating bottom-right Zoom pill is NEVER clipped) */}
+            {/* 60fps HTML5 Canvas */}
             <div className="relative h-[460px] w-full sm:h-[540px] lg:h-auto lg:min-h-0 lg:flex-1">
               <SimulationCanvas
                 engineRef={
@@ -979,6 +945,10 @@ export default function KotoDurDashboard() {
                 replayFrame={
                   replayIndex !== null ? replayBuffer[replayIndex] ?? null : null
                 }
+                zoom={canvasZoom}
+                panOffset={canvasPan}
+                onZoomChange={setCanvasZoom}
+                onPanChange={setCanvasPan}
                 onSelectBus={handleCanvasSelectBus}
                 onSnapshot={handleSnapshot}
               />

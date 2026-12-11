@@ -223,6 +223,9 @@ export interface TrackGeometry {
   centerY: number;
   straightLength: number;
   radius: number;
+  rx: number;
+  ry: number;
+  quarterArcLut: number[];
   perimeter: number;
 }
 
@@ -246,15 +249,15 @@ export const DHAKA_STOPS: ReadonlyArray<{
   position: number;
 }> = [
   { name: "Mirpur-10", bnName: "মিরপুর-১০", demandWeight: 1.25, position: 0 },
-  { name: "Kazipara", bnName: "কাজীপাড়া", demandWeight: 0.9, position: 85 },
-  { name: "Shewrapara", bnName: "শেওড়াপাড়া", demandWeight: 0.95, position: 165 },
-  { name: "Agargaon", bnName: "আগারগাঁও", demandWeight: 1.0, position: 250 },
-  { name: "Bijoy Sarani", bnName: "বিজয় সরণি", demandWeight: 0.85, position: 335 },
-  { name: "Farmgate", bnName: "ফার্মগেট", demandWeight: 1.45, position: 415 },
+  { name: "Kazipara", bnName: "কাজীপাড়া", demandWeight: 0.9, position: 80 },
+  { name: "Shewrapara", bnName: "শেওড়াপাড়া", demandWeight: 0.95, position: 155 },
+  { name: "Agargaon", bnName: "আগারগাঁও", demandWeight: 1.0, position: 230 },
+  { name: "Bijoy Sarani", bnName: "বিজয় সরণি", demandWeight: 0.85, position: 305 },
+  { name: "Farmgate", bnName: "ফার্মগেট", demandWeight: 1.45, position: 380 },
   { name: "Motijheel", bnName: "মতিঝিল", demandWeight: 1.35, position: 500 },
-  { name: "Press Club", bnName: "প্রেস ক্লাব", demandWeight: 0.9, position: 625 },
-  { name: "Shahbag", bnName: "শাহবাগ", demandWeight: 1.2, position: 750 },
-  { name: "Karwan Bazar", bnName: "কারওয়ান বাজার", demandWeight: 1.15, position: 875 },
+  { name: "Press Club", bnName: "প্রেস ক্লাব", demandWeight: 0.9, position: 665 },
+  { name: "Shahbag", bnName: "শাহবাগ", demandWeight: 1.2, position: 780 },
+  { name: "Karwan Bazar", bnName: "কারওয়ান বাজার", demandWeight: 1.15, position: 890 },
 ];
 
 export const DHAKA_BUS_FLEET: ReadonlyArray<{
@@ -396,37 +399,79 @@ export function forwardDistance(fromPos: number, toPos: number): number {
 }
 
 /**
- * Computes a tall vertical stadium (capsule) track geometry oriented North-to-South
- * to match Dhaka's Mirpur-10 (North) -> Motijheel (South) corridor.
+ * Computes a tall, sleek vertical stadium-capsule track geometry oriented North-to-South
+ * to match Dhaka's Mirpur-10 (North) -> Motijheel (South) corridor, fitting cleanly
+ * inside the canvas at 100% zoom while giving generous inner breathing room.
  */
 export function computeTrackGeometry(width: number, height: number): TrackGeometry {
   const isCompact = width < 500;
   const padX = isCompact
-    ? Math.max(76, width * 0.23)
-    : Math.max(118, width * 0.22);
+    ? Math.max(70, width * 0.19)
+    : Math.max(114, width * 0.18);
   const padY = isCompact
-    ? Math.max(46, height * 0.11)
-    : Math.max(58, height * 0.11);
-  const availW = Math.max(116, width - padX * 2);
-  const availH = Math.max(220, height - padY * 2);
+    ? Math.max(54, height * 0.12)
+    : Math.max(66, height * 0.12);
+  const availW = Math.max(140, width - padX * 2);
+  const availH = Math.max(240, height - padY * 2);
 
-  // Horizontal radius of top & bottom semicircles; keep wide enough for center HUD
-  const radius = Math.min(availW / 2, availH * 0.28);
-  const straightLength = Math.max(64, availH - radius * 2);
-  const perimeter = 2 * straightLength + 2 * Math.PI * radius;
+  // Tall vertical capsule proportions (height noticeably taller than width, wide enough inside for center HUD)
+  const rx = Math.min(availW / 2, availH * 0.37);
+  const ry = Math.min(rx * 0.78, availH * 0.25);
+  const straightLength = Math.max(96, availH - ry * 2);
+
+  // Build exact 64-segment arc-length LUT for one quarter ellipse [0, PI/2]
+  const steps = 64;
+  const quarterArcLut: number[] = [0];
+  let prevX = rx;
+  let prevY = 0;
+  let acc = 0;
+  for (let i = 1; i <= steps; i++) {
+    const theta = (i / steps) * (Math.PI / 2);
+    const x = rx * Math.cos(theta);
+    const y = ry * Math.sin(theta);
+    acc += Math.hypot(x - prevX, y - prevY);
+    quarterArcLut.push(acc);
+    prevX = x;
+    prevY = y;
+  }
+
+  const semiArc = acc * 2;
+  const perimeter = 2 * straightLength + 2 * semiArc;
 
   return {
     centerX: width / 2,
     centerY: height / 2,
     straightLength,
-    radius,
+    radius: rx,
+    rx,
+    ry,
+    quarterArcLut,
     perimeter,
   };
 }
 
+function lookupQuarterEllipseAngle(arcDist: number, lut: number[]): number {
+  const maxArc = lut[lut.length - 1];
+  if (arcDist <= 0) return 0;
+  if (arcDist >= maxArc) return Math.PI / 2;
+
+  let lo = 0;
+  let hi = lut.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (lut[mid] <= arcDist) lo = mid;
+    else hi = mid;
+  }
+
+  const segLen = lut[hi] - lut[lo];
+  const frac = segLen > 0 ? (arcDist - lut[lo]) / segLen : 0;
+  const steps = lut.length - 1;
+  return ((lo + frac) / steps) * (Math.PI / 2);
+}
+
 /**
  * Maps a track position in [0, TRACK_LENGTH) to exact arc-length coordinates,
- * tangent angle (clockwise), and outward normal vector on the vertical stadium loop.
+ * tangent angle (clockwise), and outward normal vector on the vertical stadium oval.
  *
  * Position 0 starts at the North top apex (Mirpur-10) and proceeds clockwise:
  * top-right arc -> right straightaway (Southbound) -> bottom arc -> left straightaway (Northbound) -> top-left arc.
@@ -435,65 +480,84 @@ export function getTrackPoint(position: number, geo: TrackGeometry): TrackPoint 
   const norm = wrapPosition(position) / TRACK_LENGTH;
   const dist = norm * geo.perimeter;
   const halfStraight = geo.straightLength / 2;
-  const quarterArc = (Math.PI * geo.radius) / 2;
-  const semiArc = Math.PI * geo.radius;
+  const { rx, ry, quarterArcLut } = geo;
+  const quarterArc = quarterArcLut[quarterArcLut.length - 1];
+  const semiArc = quarterArc * 2;
 
-  // Segment 1: Top-right quarter arc (North apex -> top of right straightaway)
+  // Segment 1: Top-right quarter ellipse (North apex -> top of right straightaway)
   if (dist < quarterArc) {
-    const theta = -Math.PI / 2 + dist / geo.radius;
-    const x = geo.centerX + geo.radius * Math.cos(theta);
-    const y = geo.centerY - halfStraight + geo.radius * Math.sin(theta);
+    const phi = lookupQuarterEllipseAngle(quarterArc - dist, quarterArcLut);
+    const x = geo.centerX + rx * Math.cos(phi);
+    const y = geo.centerY - halfStraight - ry * Math.sin(phi);
+    const angle = Math.atan2(ry * Math.cos(phi), rx * Math.sin(phi));
     return {
       x,
       y,
-      angle: theta + Math.PI / 2,
-      normalX: Math.cos(theta),
-      normalY: Math.sin(theta),
+      angle,
+      normalX: Math.sin(angle),
+      normalY: -Math.cos(angle),
     };
   }
 
   // Segment 2: Right straightaway (Southbound: top -> bottom)
   const d2 = dist - quarterArc;
   if (d2 < geo.straightLength) {
-    const x = geo.centerX + geo.radius;
+    const x = geo.centerX + rx;
     const y = geo.centerY - halfStraight + d2;
     return { x, y, angle: Math.PI / 2, normalX: 1, normalY: 0 };
   }
 
-  // Segment 3: Bottom semicircle (right -> South apex -> left, clockwise)
+  // Segment 3: Bottom semi-ellipse (right -> South apex -> left, clockwise)
   const d3 = d2 - geo.straightLength;
-  if (d3 < semiArc) {
-    const theta = d3 / geo.radius;
-    const x = geo.centerX + geo.radius * Math.cos(theta);
-    const y = geo.centerY + halfStraight + geo.radius * Math.sin(theta);
+  if (d3 < quarterArc) {
+    const phi = lookupQuarterEllipseAngle(d3, quarterArcLut);
+    const x = geo.centerX + rx * Math.cos(phi);
+    const y = geo.centerY + halfStraight + ry * Math.sin(phi);
+    const angle = Math.atan2(ry * Math.cos(phi), -rx * Math.sin(phi));
     return {
       x,
       y,
-      angle: theta + Math.PI / 2,
-      normalX: Math.cos(theta),
-      normalY: Math.sin(theta),
+      angle,
+      normalX: Math.sin(angle),
+      normalY: -Math.cos(angle),
+    };
+  }
+
+  const d4 = d3 - quarterArc;
+  if (d4 < quarterArc) {
+    const phi = lookupQuarterEllipseAngle(quarterArc - d4, quarterArcLut);
+    const x = geo.centerX - rx * Math.cos(phi);
+    const y = geo.centerY + halfStraight + ry * Math.sin(phi);
+    const angle = Math.atan2(-ry * Math.cos(phi), -rx * Math.sin(phi));
+    return {
+      x,
+      y,
+      angle,
+      normalX: Math.sin(angle),
+      normalY: -Math.cos(angle),
     };
   }
 
   // Segment 4: Left straightaway (Northbound: bottom -> top)
-  const d4 = d3 - semiArc;
-  if (d4 < geo.straightLength) {
-    const x = geo.centerX - geo.radius;
-    const y = geo.centerY + halfStraight - d4;
+  const d5 = d3 - semiArc;
+  if (d5 < geo.straightLength) {
+    const x = geo.centerX - rx;
+    const y = geo.centerY + halfStraight - d5;
     return { x, y, angle: -Math.PI / 2, normalX: -1, normalY: 0 };
   }
 
-  // Segment 5: Top-left quarter arc (top of left straightaway -> North apex)
-  const d5 = d4 - geo.straightLength;
-  const theta = Math.PI + d5 / geo.radius;
-  const x = geo.centerX + geo.radius * Math.cos(theta);
-  const y = geo.centerY - halfStraight + geo.radius * Math.sin(theta);
+  // Segment 5: Top-left quarter ellipse (top of left straightaway -> North apex)
+  const d6 = d5 - geo.straightLength;
+  const phi = lookupQuarterEllipseAngle(d6, quarterArcLut);
+  const x = geo.centerX - rx * Math.cos(phi);
+  const y = geo.centerY - halfStraight - ry * Math.sin(phi);
+  const angle = Math.atan2(-ry * Math.cos(phi), rx * Math.sin(phi));
   return {
     x,
     y,
-    angle: theta + Math.PI / 2,
-    normalX: Math.cos(theta),
-    normalY: Math.sin(theta),
+    angle,
+    normalX: Math.sin(angle),
+    normalY: -Math.cos(angle),
   };
 }
 
@@ -548,11 +612,11 @@ export class BusSimulationEngine {
         : "uncontrolled";
     }
     this.config = merged;
-    // Lower-right Farmgate southbound bottleneck section (between Bijoy Sarani and Motijheel)
+    // Lower-right Farmgate southbound bottleneck section
     this.bottleneck = {
       name: "Farmgate Lower-Right Traffic Bottleneck",
-      startPosition: 345,
-      endPosition: 475,
+      startPosition: 320,
+      endPosition: 445,
       speedFactor: this.config.bottleneckSpeedFactor,
       enabled: this.config.bottleneckEnabled,
     };
@@ -1499,7 +1563,7 @@ export class BusSimulationEngine {
 
   private getNearestMainBusEtaToFarmgate(): number {
     let minEta = Infinity;
-    const farmgatePos = 415;
+    const farmgatePos = 380;
     const cruise = BUS_BASE_SPEED * this.config.baseSpeedMultiplier;
     for (const bus of this.buses) {
       const dist = forwardDistance(bus.position, farmgatePos);
@@ -1515,8 +1579,8 @@ export class BusSimulationEngine {
     // Detect cascading congestion at Farmgate Transfer Hub if a main bus is jammed or stacked near Farmgate
     const mainBusesNearFarmgate = this.buses.filter(
       (b) =>
-        (b.position >= 355 && b.position <= 465 && b.jamTimer > 0) ||
-        (b.position >= 375 && b.position <= 445 && b.isQueuedBehindBus)
+        (b.position >= 325 && b.position <= 435 && b.jamTimer > 0) ||
+        (b.position >= 345 && b.position <= 415 && b.isQueuedBehindBus)
     ).length;
     this.cascadingJamActive = mainBusesNearFarmgate >= 1;
 
